@@ -1,0 +1,47 @@
+# Project Log (Claude's working doc)
+
+Purpose: keep track of where the project is, what was decided, and why, so any future session can pick up without re-deriving context. This doc can be edited and restructured. The learning doc (`docs/LEARNING.md`) is the append-only one.
+
+## Context
+
+- **Owner's goal:** practice for a **solo** 6-hour hackathon run by **Zamp** (zamp.ai), where they have to build an AI agent. Secondary goals: learn agent-building end to end, and end up with a resume-worthy project.
+- **Owner's background:** Python. **Zero AI/ML background**, so explain everything from scratch. Wants industry best practices used *and named/explained*.
+- **Hackathon facts known:** solo; ~$2.5k of model API credits provided (provider and access method unknown); AI coding tools allowed. Unknown: judging criteria, exact problem statement.
+- **Zamp, as researched 2026-11-29:** AI agents ("digital employees") for enterprise finance and ops: order-to-cash, procure-to-pay, accounting/reporting, banking ops (chargebacks). Runs on Amazon Bedrock. (A different company, zamp.com, does sales tax; assumed not ours.)
+- **Machine:** Windows 11, Python 3.14.0, uv 0.12.1, git 2.55, Node 24.11. **GPU: NVIDIA RTX 5070 Ti, 16 GB VRAM; 31 GB RAM; Ryzen 7 7700.** Ollama not installed yet.
+- **How we work:** after every step, update this log and append a new entry to `docs/LEARNING.md`. **Never run git**: give the owner the commands (see CLAUDE.md).
+- **Repo:** the owner is creating an empty GitHub repo and doing the first push themselves. `.gitignore` and `README.md` were added for it.
+
+## Current status
+
+**Phase:** Brainstorming → design. Agent and build approach confirmed; the model provider was changed to free local models. Next: the short design doc.
+
+## Milestones
+
+| # | Milestone | Status | Date |
+|---|-----------|--------|------|
+| 0 | Kickoff: research Zamp, set up the two docs, start brainstorming | done | 2026-11-29 |
+| 1 | Decide what the agent does, the stack, and the scope | in progress | |
+
+## Decisions
+
+| Date | Decision | Why | Who decided |
+|------|----------|-----|-------------|
+| 2026-11-29 | Keep both docs as local Markdown under `docs/` | Versionable with the code, readable by future sessions, shows up on GitHub | Claude's call |
+| 2026-11-29 | Domain: a finance-ops agent like Zamp's (option A) | Most direct hackathon practice; strong resume story | Owner |
+| 2026-11-29 | Language: Python | Owner's preference; also the most common language for agent work | Owner |
+| 2026-11-29 | Agent: AP invoice agent (extract → 3-way match tools → approve / flag / human review, audit trail, evals) | Mirrors Zamp's procure-to-pay product | Proposed by Claude, accepted by owner |
+| 2026-11-29 | Build approach: hand-written loop first, port to LangGraph later | Learn the fundamentals, then the framework | Owner |
+| 2026-11-29 | Models: free open-weight models (from Hugging Face) run locally via **Ollama**, called through the **OpenAI-compatible API** (`openai` Python client + `base_url`) | Owner wants zero cost. HF's hosted free credits are ~$0.10/month or removed, so not viable. The 16 GB GPU runs ~8–14B models well. The OpenAI-compatible format is the de-facto standard (Ollama, vLLM, Groq, HF, OpenAI, Bedrock's OpenAI-compatible endpoint), so the hackathon's provider is a config swap | Owner asked for free; Claude picked local + OpenAI-compatible |
+| 2026-11-29 | Design for small models: deterministic code does checks; LLM extracts and decides; strict schemas + validation + retries | Small open models are weaker at multi-step tool use than frontier models | Claude's call |
+
+## Open questions
+
+- Which provider the hackathon credits are for (ask organizers; check the invite email).
+- Judging criteria (demo? code quality? business impact?).
+
+## Next steps
+
+1. Owner pushes the initial commit to GitHub.
+2. Owner installs Ollama; pick the exact model at setup (a current Qwen-family instruct model with tool support that fits in 16 GB).
+3. Write the short design doc, get approval, then plan the build in milestones (each teaching one core agent concept).
