@@ -14,14 +14,26 @@ Purpose: keep track of where the project is, what was decided, and why, so any f
 
 ## Current status
 
-**Phase:** Brainstorming → design. Agent and build approach confirmed; the model provider was changed to free local models. Next: the short design doc.
+**Phase:** Design review. Full design written at `docs/design/2026-11-30-ap-invoice-agent-design.md` (10 milestones). Waiting on owner approval; then write the implementation plan for milestone 1.
+
+Ollama v0.40.19 is installed (2026-11-30), with no models pulled yet. Its folder isn't on PATH in Claude's shell yet; use `$env:LOCALAPPDATA\Programs\Ollama\ollama.exe` or a new terminal.
 
 ## Milestones
 
 | # | Milestone | Status | Date |
 |---|-----------|--------|------|
 | 0 | Kickoff: research Zamp, set up the two docs, start brainstorming | done | 2026-11-29 |
-| 1 | Decide what the agent does, the stack, and the scope | in progress | |
+| 0.5 | Decide what the agent does, the stack, the scope; write the design | done, awaiting approval | 2026-11-30 |
+| 1 | Setup + first model call + model bake-off | not started | |
+| 2 | Domain models + mock ERP + synthetic invoices | not started | |
+| 3 | Deterministic checks + tool registry | not started | |
+| 4 | Extraction (PDF → validated Invoice) | not started | |
+| 5 | Hand-written agent loop + CLI | not started | |
+| 6 | Policy gate + human review + audit trail | not started | |
+| 7 | Evals (false-approval rate, baseline, model comparison) | not started | |
+| 8 | Streamlit demo UI | not started | |
+| 9 | Port to LangGraph + compare | not started | |
+| 10 | Polish + hackathon playbook | not started | |
 
 ## Decisions
 
@@ -42,6 +54,6 @@ Purpose: keep track of where the project is, what was decided, and why, so any f
 
 ## Next steps
 
-1. Owner pushes the initial commit to GitHub.
-2. Owner installs Ollama; pick the exact model at setup (a current Qwen-family instruct model with tool support that fits in 16 GB).
-3. Write the short design doc, get approval, then plan the build in milestones (each teaching one core agent concept).
+1. Owner approves the design (or corrects it) and commits it.
+2. Write the milestone 1 implementation plan (writing-plans), then build it.
+3. Model candidates for the bake-off: Qwen3 14B, Qwen3.5 9B, gpt-oss 20B (confirm Ollama tags at setup). Set `OLLAMA_CONTEXT_LENGTH=16384`.

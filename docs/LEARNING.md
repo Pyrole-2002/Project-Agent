@@ -234,3 +234,82 @@ client = OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")  # local
 1. Why can't you just download a 14B model at full precision onto a 16 GB GPU? What makes it fit?
 2. Your agent works with Ollama locally. At the hackathon you get an OpenAI-compatible endpoint. What do you change in the code?
 3. You ran `git add .` and `git status` shows `.env` in the list. What went wrong, and what do you do *before* committing?
+
+---
+
+## Entry 4 (2026-11-30): Design docs, and the architecture ideas behind ours
+
+Our design lives at `docs/design/2026-11-30-ap-invoice-agent-design.md`. This entry explains the *ideas* in it, which are reusable for any agent, including the one you'll build at the hackathon.
+
+### 4.1 Why engineers write a design doc before coding
+
+At most tech companies, any non-trivial project starts with a short design doc (Google calls them "design docs", Amazon writes "6-pagers", others say "RFCs"). It forces you to settle **what** and **why** before **how**, and it's far cheaper to change a paragraph than a codebase. The standard sections, all in ours:
+- **Goals / non-goals:** what's in and what's explicitly *out*. Non-goals stop scope creep ("let's also add OCR!").
+- **Anti-goals:** outcomes that count as failure even if the code runs. Ours: approving a bad invoice.
+- **Constraints:** hardware, money, time, rules.
+- **Approaches considered:** alternatives and why they lost. Reviewers trust a design more when they see the options were weighed.
+- **Milestones:** small, checkable chunks. Each ends with something that *works*.
+
+**Hackathon tip:** spend the first 20–30 minutes of the 6 hours writing a one-page version of this. It feels slow, but it's the single biggest predictor of finishing.
+
+### 4.2 "The LLM proposes, code disposes"
+
+The most important architecture idea in this project, and in enterprise AI in general.
+- The LLM is good at **fuzzy** work: reading a messy PDF, deciding what to look into, explaining findings in plain English.
+- Code is good at **exact** work: arithmetic, comparing numbers to tolerances, matching IDs, enforcing rules.
+- So the LLM never has the final say on money. A **policy gate** in plain Python re-checks everything and can only make the result *more cautious*. If the model says "approve" but a check failed, the gate overrides it to "flagged" and logs that it did.
+
+This is a form of **defense in depth**: several independent layers of protection, so one failing layer (the model hallucinating) doesn't cause harm.
+
+### 4.3 Workflow + agent hybrid
+
+Our pipeline is mostly a fixed **workflow** (ingest → extract → investigate → policy → outcome), with an **agent** in only one step (investigate), where the right next action depends on the invoice. That's the "workflow first, agent where needed" practice (Entry 2, B1).
+
+We'll also build a **baseline**: the same pipeline with the agent replaced by "run every check in order." If the agent doesn't beat the baseline, the agent isn't earning its cost. Comparing against a simple baseline is standard in ML and in any serious engineering evaluation. Always ask: "better than what?"
+
+### 4.4 Separation of concerns
+
+Each module has one job: `ingest` reads PDFs, `extraction` transcribes, `checks` judges, `agent` orchestrates, `policy` enforces, `audit` records. Benefits:
+- each part can be **tested alone**,
+- each part can be **measured alone** (e.g. "extraction is 97% accurate, but decisions are 85%" tells you where to look),
+- each part can be **swapped** (a new model, a new UI) without touching the rest.
+
+### 4.5 Dependency injection and the FakeLLM
+
+The agent doesn't create its own model client; it's **handed one** (that's "dependency injection"). In tests we hand it a **FakeLLM** that returns scripted replies ("first call `get_purchase_order`, then `submit_decision`"). So we can test the loop's logic (tool dispatch, error handling, step limits) instantly, for free, with no GPU, and get the same result every time. Real-model behavior is tested separately by evals.
+
+**Test pyramid:** many fast unit tests at the bottom (pure functions), fewer integration tests in the middle (FakeLLM), a few slow end-to-end evals at the top (the real model).
+
+### 4.6 Evals: measuring something that isn't deterministic
+
+The same prompt can produce different outputs, so "it worked when I tried it" means little. Evals fix that:
+- **A labeled dataset:** inputs with known correct answers (our ~30 scenario invoices).
+- **Metrics that match the business risk.** Our headline is the **false approval rate**: how often a *bad* invoice got approved. In finance that's the expensive mistake. A false flag just costs a human a minute.
+- **Precision and recall** for the problems found:
+  - *Precision* = of the problems the agent reported, how many were real? (Low precision = crying wolf.)
+  - *Recall* = of the real problems, how many did the agent catch? (Low recall = missing fraud.)
+- **Dev/test split:** tune prompts while looking at the dev cases only, and score on held-out test cases you never tune against. Otherwise you **overfit**: the prompt gets great at the cases you've seen and no better at new ones.
+
+### 4.7 Guardrails on the loop
+
+Agents fail in predictable ways, so the loop defends against each:
+- **Infinite loops** → max 12 steps, plus a detector for the same call repeated.
+- **Hangs** → an overall timeout.
+- **Model chats instead of acting** → one nudge ("call a tool or submit your decision").
+- **Bad tool arguments** → validate before running; send the error back as the tool result so the model can fix it.
+- **Any guardrail trips** → the outcome is NEEDS_REVIEW. *Fail safe*: when unsure, hand it to a human.
+
+### 4.8 A gotcha worth remembering: context length on Ollama
+
+Ollama's default context window is small. If your prompt plus history is longer, the **oldest text gets silently cut**, often the system prompt with all your rules! Symptom: the agent "forgets" instructions. Fix: start the Ollama server with `OLLAMA_CONTEXT_LENGTH=16384` (or more). Larger contexts use more VRAM.
+
+### 4.9 Vocabulary
+
+Design doc / RFC, non-goal, anti-goal, defense in depth, baseline, separation of concerns, dependency injection, FakeLLM / test double, test pyramid, precision, recall, overfitting, dev/test split, fail safe, src layout (Python's standard folder structure: your package lives in `src/`, which stops tests from accidentally importing code that isn't installed).
+
+### 4.10 Check yourself
+
+1. The agent says APPROVE, but `three_way_match` found a 5% price difference. What happens, and which component makes it happen?
+2. Your agent catches every real problem but also flags half the clean invoices. Is precision or recall low? Which matters more for a demo to a finance team, and why do both matter?
+3. Why test the agent loop with a FakeLLM instead of the real model?
+4. Your agent suddenly ignores a rule in the system prompt on long invoices only. What's the first thing you'd check?
