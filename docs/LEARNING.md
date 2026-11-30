@@ -372,3 +372,654 @@ Implementation plan, interface / contract, TDD, red-green-refactor, unhappy path
 2. Task 4 (the CLI) uses `get_llm`, which Task 3 produces. If Task 3 renamed it to `make_llm` without updating the plan, what would break, and when would you find out?
 3. Name two "unhappy path" inputs for a feature you've built before that the spec never mentioned.
 4. Why use the library's retries instead of a `for` loop with `time.sleep`?
+
+---
+
+## Entry 6 (2026-11-30): Milestone 1 code, explained line by line, and how tests work (from zero)
+
+From here on, every code step gets two levels of explanation:
+- **High level:** what each file is for and how the pieces connect.
+- **Low level:** the actual code, line by line where it matters.
+
+Tests get the same treatment, starting from zero. Open the files next to this entry as you read.
+
+### 6.1 The big picture: what we built
+
+```
+pyproject.toml        the project's ID card: name, dependencies, tool settings
+.python-version       "3.13": which Python uv uses
+uv.lock               exact versions of every installed package (generated; commit it)
+.env.example          example settings (committed). Your real .env is git-ignored.
+src/ap_agent/
+  __init__.py         marks the folder as a package; holds __version__
+  config.py           Settings: reads AP_* env vars / .env into one typed object
+  llm.py              the ONLY file that talks to a model
+  cli.py              the `ap` command (`ap hello`)
+tests/
+  __init__.py         makes tests/ a package so tests can `from tests.fakes import ...`
+  fakes.py            FakeLLM + make_response(): stand-ins used by tests
+  test_package.py     1 test
+  test_config.py      4 tests
+  test_llm.py         9 tests
+  test_cli.py         4 tests
+scripts/smoke_test.py the model bake-off (results come once models are downloaded)
+```
+
+**What happens when you type `uv run ap hello`:**
+
+```
+you ──► uv run ap hello
+         │  uv makes sure .venv matches uv.lock, then runs the `ap` entry point
+         ▼
+cli.py   hello()  ── get_llm() ──► llm.py  OpenAICompatClient(settings)
+         │                                   ▲
+         │                         config.py get_settings() reads AP_* env vars / .env
+         ▼
+llm.py   chat([{"role": "user", "content": "Say hello..."}])
+         │  openai library sends HTTP POST http://localhost:11434/v1/chat/completions
+         ▼
+Ollama   runs the model on your GPU, returns JSON
+         ▼
+llm.py   converts that JSON into OUR LLMResponse (content, tool_calls, tokens, latency)
+         ▼
+cli.py   prints the reply + "model=… tokens=…/… latency=…ms"
+```
+
+Notice the direction of dependencies: `cli.py` knows about `llm.py`, and `llm.py` knows about `config.py` and `openai`. Nothing else will ever import `openai`. That one rule is what makes "swap the provider by editing `.env`" true.
+
+### 6.2 Core concepts this milestone touches (tokens, messages, temperature)
+
+- **Token:** models don't read letters or words. They read **tokens**, chunks of text of roughly ¾ of a word on average ("invoice" might be 1 token, "reconciliation" 3). Everything is counted in tokens: how much you can send (the **context window**, which we set to 16,384), how long a reply takes, and with paid APIs, the cost. `input_tokens` = what we sent; `output_tokens` = what the model generated.
+- **How a model "replies":** it predicts the next token, appends it, predicts the next, and so on. That's why replies stream out word by word, and why longer outputs take longer.
+- **Chat messages:** a conversation is a list of dicts, each with a `role`:
+  - `system`: standing instructions ("You are an AP clerk. Never approve without a PO.")
+  - `user`: the human's (or our program's) input
+  - `assistant`: the model's earlier replies
+  - `tool`: the result of a tool the model asked us to run (milestone 5)
+
+  The model has **no memory** between calls. Every call, you send the whole conversation again. That's why context length matters.
+- **Temperature:** at each step the model has a probability for every possible next token. Temperature 0 means "always take the most likely one". It's as repeatable as possible, which is what you want for finance. Higher temperatures pick less likely tokens sometimes, which is "creative".
+- **Seed:** the random-number starting point. A fixed seed makes any leftover randomness repeatable. Even so, GPUs can give tiny run-to-run differences. That's why the bake-off runs each check 3 times.
+
+### 6.3 Project files (Task 1), line by line
+
+**`pyproject.toml`**: the standard config file for a Python project (defined by PEP 621, an official Python standard).
+
+```toml
+[project]
+name = "ap-agent"               # the distribution name (what you'd `pip install`)
+version = "0.1.0"               # semantic versioning: MAJOR.MINOR.PATCH
+requires-python = ">=3.13"
+dependencies = ["httpx2>=2.16.2", "openai>=3.60.0", ...]   # needed to RUN the app
+```
+- `dependencies` were added by `uv add openai ...`, which also installs them and updates `uv.lock`. `>=3.60.0` means "this version or newer". The *exact* versions live in `uv.lock`.
+- **Why a lockfile?** `pyproject.toml` says what's *allowed*; `uv.lock` records what was *actually installed*, down to every sub-dependency. Commit it, and anyone (or you at the hackathon) gets the identical environment with `uv sync`. "Works on my machine" stops being a problem. This is a **reproducible build**.
+
+```toml
+[project.scripts]
+ap = "ap_agent.cli:app"
+```
+- An **entry point**: "create a command named `ap` that calls the object `app` in the module `ap_agent.cli`". That's why `uv run ap hello` works.
+
+```toml
+[build-system]
+requires = ["uv_build>=0.12.1,<0.13.0"]
+build-backend = "uv_build"
+```
+- How to turn the source into an installable package. uv installs *our own project* into `.venv` in "editable" mode, so code changes take effect immediately, without reinstalling.
+
+```toml
+[dependency-groups]
+dev = ["pytest>=9.2.0", "ruff>=0.17.6"]
+```
+- **Dev dependencies:** needed to *develop* (test, lint), not to *run* the app. Added with `uv add --dev`. Keeping them separate keeps production installs small.
+
+```toml
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+extend-exclude = ["docs"]
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+```
+- **ruff** is two tools in one:
+  - A **linter** (`ruff check`) finds likely bugs and bad patterns. The rule families we turned on:
+    - `E`: pycodestyle (PEP 8 style errors)
+    - `F`: pyflakes (unused imports, undefined names: real bugs)
+    - `I`: import sorting
+    - `UP`: pyupgrade (use modern syntax for our Python version)
+    - `B`: bugbear (common bug patterns, like mutable default arguments)
+    - `SIM`: simplify (code that could be simpler)
+  - A **formatter** (`ruff format`) rewrites code into one consistent style, so nobody argues about spacing.
+  - `extend-exclude = ["docs"]`: this ruff version also reformats Python code *inside Markdown*. It tried to change this append-only file, so we excluded `docs/`.
+
+```toml
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+```
+- `testpaths`: where pytest looks for tests.
+- `-ra`: print a short summary of every non-passing test at the end.
+- `--strict-markers`: a typo in a test marker becomes an error instead of being silently ignored.
+
+**`.python-version`** contains `3.13`. uv reads it and uses (downloading if needed) exactly that Python. 3.14 is newest, but some libraries lag behind a new release, so one version back is the safe choice.
+
+**`src/ap_agent/__init__.py`**
+```python
+from importlib.metadata import version
+__version__ = version("ap-agent")
+```
+- A folder with `__init__.py` is a **package** (importable as `ap_agent`).
+- `importlib.metadata.version("ap-agent")` reads the version from the *installed* package metadata, which came from `pyproject.toml`. So the version is written in exactly one place. This is the **single source of truth** principle: duplicate facts drift apart.
+
+**Why the `src/` folder?** If the package sat at the top level, `import ap_agent` could import the raw folder even when the package isn't installed properly. Tests would then pass on your machine and fail elsewhere. With `src/`, tests can only import the *installed* package.
+
+**Two surprises during setup (lessons, not just trivia):**
+1. `uv init` copied your git name *and email* into `pyproject.toml`. Since this repo is public, I removed the email. **Lesson:** read what generators write before committing it.
+2. The installed `openai` library is version **3.60** and uses a networking library called **`httpx2`**, not the older `httpx` I'd planned. I found this by inspecting the installed package, not from memory. **Lesson:** libraries change. Check the version you actually have (`inspect.signature(...)`, `dir(module)`, the docs) before writing code against it.
+
+### 6.4 `config.py` (Task 2): high level
+
+**Purpose:** one typed object holding all settings, filled from environment variables or a `.env` file, with safe defaults. This is the **12-factor app** practice (a well-known set of rules for building apps): *config lives in the environment, not in code*. The same code then runs against local Ollama, a hosted API at the hackathon, or a test server, and only the environment differs.
+
+**Where a value comes from (highest priority first):**
+1. Arguments passed in code: `Settings(llm_model="x")` (tests use this)
+2. Real environment variables: `AP_LLM_MODEL=x`
+3. The `.env` file
+4. The default written in the class
+
+### 6.5 `config.py`: low level
+
+```python
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+```
+- **Pydantic** is a library that *validates data against type hints*. You declare fields with types, and Pydantic checks and converts incoming data, raising a clear error if it doesn't fit. `BaseSettings` (from `pydantic-settings`) is a Pydantic model that also knows how to read env vars and `.env` files.
+
+```python
+    model_config = SettingsConfigDict(
+        env_prefix="AP_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+```
+- `model_config` is a special attribute Pydantic reads for class-wide options.
+- `env_prefix="AP_"`: the field `llm_model` is read from `AP_LLM_MODEL`. The prefix prevents clashes with other programs' variables (lots of tools read `MODEL` or `API_KEY`).
+- `extra="ignore"`: unknown keys in `.env` aren't an error.
+
+```python
+    llm_base_url: str = Field(default="http://localhost:11434/v1", description="...")
+    llm_timeout_s: float = Field(default=120.0, gt=0, description="...")
+    llm_max_retries: int = Field(default=2, ge=0, description="...")
+```
+- `name: type = default` is a **class attribute with a type annotation**. Pydantic turns each one into a validated field.
+- `Field(...)` adds rules: `gt=0` means "greater than 0" and `ge=0` means "≥ 0". `AP_LLM_TIMEOUT_S=-5` fails *at startup* with a clear message, instead of misbehaving later. This is called **fail fast**.
+- **Type conversion:** environment variables are always strings. Pydantic converts `"5"` into `5.0` because the field is `float`. `test_env_vars_override_defaults` checks this.
+
+```python
+    llm_api_key: SecretStr = Field(default=SecretStr("ollama"), ...)
+```
+- `SecretStr` wraps a string so that printing or logging it shows `**********`. To get the real value you must ask explicitly: `.get_secret_value()`. Keys leak most often through logs and error messages, so this makes leaking hard by accident. It's a **secure by default** practice.
+
+```python
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
+```
+- `@lru_cache` is a **decorator**: a function that wraps another function to add behavior. This one remembers the result, so the first call builds `Settings()` (reading `.env`) and later calls return the same object instantly.
+- `-> Settings` is a return **type hint**. Python doesn't enforce it at runtime, but editors and tools use it, and it documents the function.
+
+**`.env.example`** lists every setting with its default and a comment. New users copy it to `.env`. The real `.env` is in `.gitignore`, so secrets never reach GitHub. A test checks that the example file actually loads.
+
+### 6.6 `llm.py` (Task 3): high level
+
+This file is an **adapter**, a design pattern: it converts one interface (the `openai` library's objects) into the interface *our* app wants (`LLMResponse`). The rest of the app only ever sees our types. If we swap libraries or providers, only this file changes.
+
+It has five parts:
+1. `ToolCall` and `LLMResponse`: our data types.
+2. `LLMError`: our one error type, with messages safe to show a user.
+3. `LLMClient`: the **interface** (what any LLM must look like).
+4. `OpenAICompatClient`: the real implementation.
+5. `get_llm()`: the one place the app gets an LLM, which tests can replace.
+
+### 6.7 `llm.py`: low level
+
+**Data types**
+```python
+@dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: dict | None
+    raw_arguments: str
+```
+- `@dataclass` auto-writes the boring methods for a class that mostly holds data: `__init__` (so `ToolCall(id=..., name=...)` works), `__repr__` (nice printing), and `__eq__` (two ToolCalls with equal fields are `==`, which our tests rely on).
+- `frozen=True` makes instances **immutable**: assigning `tc.name = "x"` raises an error. An LLM reply is a record of what happened, and records shouldn't change after the fact (important for audit trails later).
+- `dict | None` means "a dict, or None". `None` here means "the model wrote broken JSON". It's an explicit, type-visible way to say "might be missing".
+- Why a dataclass here but Pydantic in config? Pydantic *validates* untrusted input (env vars). These objects are built by our own code from already-parsed data, so a plain dataclass is lighter and enough.
+
+**The interface**
+```python
+class LLMClient(Protocol):
+    def chat(self, messages: list[dict], *, tools: list[dict] | None = None,
+             response_format: dict | None = None) -> LLMResponse: ...
+```
+- A `Protocol` describes a *shape*: "anything that has a `chat` method with this signature". Classes don't need to inherit from it. `FakeLLM` never mentions `LLMClient`, yet it counts as one because it has a matching `chat`. This is **structural typing** (also called "duck typing, but checked": if it quacks like a duck...).
+- The body `...` (Ellipsis) means "no implementation here; this is only a description".
+- The `*` in the parameter list makes everything after it **keyword-only**: you must write `chat(msgs, tools=[...])`, not `chat(msgs, [...])`. That prevents mixing up arguments with similar types.
+- `= None` defaults make `tools` and `response_format` optional.
+
+**Building the real client**
+```python
+def __init__(self, settings: Settings, *, http_client: httpx2.Client | None = None):
+    self._settings = settings
+    self._client = openai.OpenAI(
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key.get_secret_value(),
+        timeout=settings.llm_timeout_s,
+        max_retries=settings.llm_max_retries,
+        http_client=http_client,
+    )
+```
+- The settings are **passed in** rather than read inside, which is **dependency injection**: the caller decides what the object depends on. Tests pass test settings; the app passes real ones.
+- The leading underscore in `self._client` is a Python convention for "internal, don't touch from outside".
+- `http_client`: normally `None` (the openai library makes a real network client). Tests pass a client with a fake transport. That one seam is what lets us test this class with no network.
+- `max_retries`: the library's built-in retry with exponential backoff (Entry 5.5).
+
+**Making the call**
+```python
+optional: dict = {}
+if tools is not None:
+    optional["tools"] = tools
+...
+completion = self._client.chat.completions.create(
+    model=s.llm_model, messages=messages, temperature=0, seed=s.llm_seed, **optional,
+)
+```
+- `**optional` **unpacks a dict into keyword arguments**: if `optional == {"tools": [...]}`, the call becomes `create(..., tools=[...])`. If it's empty, nothing extra is sent. We avoid sending `"tools": null` because some servers reject it.
+- Under the hood, `create(...)` sends an HTTP POST to `{base_url}/chat/completions` with a JSON body like:
+  ```json
+  {"model": "qwen3:14b", "messages": [{"role": "user", "content": "hi"}], "temperature": 0, "seed": 42}
+  ```
+  and gets back JSON like:
+  ```json
+  {"model": "qwen3:14b",
+   "choices": [{"message": {"role": "assistant", "content": "Hello!"}, "finish_reason": "stop"}],
+   "usage": {"prompt_tokens": 12, "completion_tokens": 3}}
+  ```
+  This JSON format is the "OpenAI-compatible API" that Ollama, vLLM, Groq and many others copy.
+
+**Timing**
+```python
+start = time.perf_counter()
+... the call ...
+latency_ms = (time.perf_counter() - start) * 1000
+```
+- `perf_counter()` is a high-resolution clock meant for measuring durations. (`time.time()` can jump if the system clock changes.) Multiply by 1000 to turn seconds into milliseconds.
+
+**Turning library errors into our error**
+```python
+except (openai.APIConnectionError, openai.APITimeoutError) as e:
+    raise LLMError(f"Can't reach the model server at {s.llm_base_url}. Is Ollama running?") from e
+except openai.NotFoundError as e:
+    raise LLMError(f"Model '{s.llm_model}' not found on the server. Try: ollama pull {s.llm_model}") from e
+except openai.APIError as e:
+    raise LLMError(f"Model server error: {e}") from e
+```
+- `try/except` catches exceptions. `except (A, B) as e` catches either type and names it `e`.
+- **Order matters:** Python checks `except` clauses top to bottom, and `APIError` is the *parent* of the others (an exception hierarchy). If `APIError` came first, it would catch everything and the specific messages would never run. **Rule: most specific first.**
+- `raise NewError(...) from e` **chains** exceptions: the new error keeps the original as its "cause", so a developer debugging can still see the real low-level error. The user sees only our friendly message.
+- Why translate at all? Callers (the CLI now, the agent later) only need to handle **one** error type, `LLMError`, and never need to know about `openai`. Errors stay inside the adapter like everything else.
+- The f-strings (`f"...{s.llm_model}..."`) insert values into text.
+
+**Parsing the reply**
+```python
+message = completion.choices[0].message
+usage = completion.usage
+return LLMResponse(
+    content=_clean_content(message.content),
+    tool_calls=[_to_tool_call(tc) for tc in (message.tool_calls or [])],
+    model=completion.model,
+    input_tokens=usage.prompt_tokens if usage else 0,
+    output_tokens=usage.completion_tokens if usage else 0,
+    latency_ms=latency_ms,
+)
+```
+- `choices[0]`: the API can return several alternative replies; we ask for one, so we take the first.
+- `message.tool_calls or []`: if `tool_calls` is `None`, use an empty list instead (`x or y` returns `y` when `x` is "falsy": None, empty, 0).
+- `[_to_tool_call(tc) for tc in ...]` is a **list comprehension**: "build a list by applying this to each item". It's the same as a `for` loop with `append`, in one line.
+- `usage.prompt_tokens if usage else 0` is a **conditional expression** (one-line if/else). This handles servers that omit `usage`.
+
+**Helpers**
+```python
+_THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", flags=re.DOTALL)
+```
+- A **regular expression** (a pattern for matching text), compiled once at import time for speed:
+  - `^`: start of text
+  - `\s*`: any whitespace
+  - `<think>` and `</think>`: the literal tags
+  - `.*?`: any characters, **non-greedy**, so it stops at the *first* `</think>`
+  - `re.DOTALL`: lets `.` match newlines too (thinking spans many lines)
+  - The `r"..."` raw string stops Python from interpreting the backslashes itself.
+- `_clean_content` replaces that block with `""`. A leading underscore on a module-level name means "private to this module".
+
+```python
+def _to_tool_call(tc) -> ToolCall:
+    raw = tc.function.arguments or ""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        parsed = None
+    if not isinstance(parsed, dict):
+        parsed = None
+    return ToolCall(id=tc.id, name=tc.function.name, arguments=parsed, raw_arguments=raw)
+```
+- Tool arguments arrive as a **JSON string**, written by the model one token at a time, so it can be malformed. `json.loads` turns valid JSON text into Python objects and raises `JSONDecodeError` otherwise.
+- We catch that and set `None` instead of crashing. Even *valid* JSON like `[1, 2]` isn't usable as named arguments, so `isinstance(parsed, dict)` filters it out.
+- Keeping `raw_arguments` means the agent loop (milestone 5) can show the model exactly what it wrote and ask it to fix it. This is **graceful degradation**: one bad reply shouldn't take the whole program down.
+
+```python
+def get_llm(settings: Settings | None = None) -> LLMClient:
+    return OpenAICompatClient(settings or get_settings())
+```
+- A **factory function**: the one place that decides which concrete LLM the app uses. The return type is the *interface* `LLMClient`, not the concrete class, so callers depend on the shape, not the implementation.
+
+### 6.8 `cli.py` (Task 4)
+
+**High level:** the user-facing layer. It does only three things: get an LLM, call it, and print the result or a friendly error. There's no business logic here, so it stays thin and easy to test.
+
+**Low level**
+```python
+app = typer.Typer(no_args_is_help=True, help="AP Invoice Agent.")
+```
+- **Typer** builds command-line apps from normal Python functions. It reads your type hints and defaults to create options, `--help` pages, and argument validation.
+- `no_args_is_help=True`: typing just `ap` shows help instead of doing nothing.
+
+```python
+@app.callback()
+def main() -> None:
+    """AP Invoice Agent: ..."""
+```
+- With only one command, Typer would make `ap` *itself* run `hello`. Registering a callback forces a "group" layout: `ap <command>`. Then `ap process` and `ap review` can be added later without changing how `ap hello` is called.
+
+```python
+@app.command()
+def hello(prompt: str = typer.Option("Say hello in one short sentence.", help="...")) -> None:
+```
+- `@app.command()` registers the function as the subcommand `hello` (the function's name becomes the command's name).
+- `typer.Option(default, help=...)` makes `--prompt "..."` an optional flag with that default. The docstring becomes the command's help text.
+
+```python
+    llm = get_llm()
+    try:
+        resp = llm.chat([{"role": "user", "content": prompt}])
+    except LLMError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(code=1) from None
+```
+- `typer.echo(..., err=True)` prints to **stderr** (standard error), not **stdout** (standard output). Programs have two output channels: stdout for results, stderr for problems. Scripts can then capture results without errors mixed in.
+- `raise typer.Exit(code=1)` ends the program with **exit code 1**. Exit codes are how programs report success to other programs: 0 = success, anything else = failure. CI systems and scripts check them. PowerShell shows the last one in `$LASTEXITCODE`.
+- `from None` hides the chained exception, so the user sees one clean line, not a traceback.
+
+```python
+    typer.echo(resp.content or "(no text in reply)")
+    stats = (f"model={resp.model} tokens={resp.input_tokens}/{resp.output_tokens} "
+             f"latency={resp.latency_ms:.0f}ms")
+    typer.secho(stats, dim=True)
+```
+- `:.0f` in an f-string formats a float with 0 decimal places (`1234.567` → `1235`).
+- `secho` = "styled echo"; `dim=True` prints it greyed out.
+- Two f-strings side by side inside parentheses are joined automatically (implicit string concatenation), which keeps long lines readable.
+
+**Real-world check:** with Ollama running but no model pulled, `uv run ap hello` printed
+`Error: Model 'qwen3:14b' not found on the server. Try: ollama pull qwen3:14b` and exited with code 1. That's the exact unhappy path from the plan, working against the real server.
+
+### 6.9 Testing from zero
+
+#### What a test is
+
+A **test** is a small program that runs your code with a known input and checks the output. Instead of manually running `ap hello` after every change and eyeballing it, you run 18 tests in one second and they tell you exactly what broke. That gives you:
+- **Confidence to change code:** a refactor that breaks something fails a test immediately (a **regression** is when something that used to work breaks).
+- **Living documentation:** a test named `test_bad_tool_json_does_not_crash` tells you that case was handled on purpose.
+- **Design pressure:** code that's hard to test is usually badly structured. Making `llm.py` testable forced the clean adapter design.
+
+#### How pytest finds and runs tests
+
+When you run `uv run pytest`:
+1. pytest looks in `testpaths` (`tests/`) for files named `test_*.py`.
+2. Inside them, it collects every function whose name starts with `test_`.
+3. It runs each one. A test **passes** if it finishes without an exception and **fails** if anything raises, usually a failed `assert`.
+4. It prints a report.
+
+```
+tests/test_llm.py::test_plain_reply_is_parsed PASSED      <- -v (verbose) shows each test
+18 passed in 1.00s                                        <- -q (quiet) shows only this
+```
+- `ERROR ... during collection` (which you saw when the module didn't exist) means pytest couldn't even *import* the test file. That's different from a test *failing*.
+- Run one file: `uv run pytest tests/test_llm.py`. Run one test: `uv run pytest tests/test_llm.py::test_plain_reply_is_parsed`. Run tests whose name matches a word: `uv run pytest -k think`.
+
+#### `assert`, and why pytest's failures are readable
+
+```python
+assert resp.content == "Hello!"
+```
+`assert <condition>` does nothing if the condition is true and raises `AssertionError` if it's false. pytest rewrites asserts behind the scenes so a failure shows both values:
+```
+E   AssertionError: assert '<think>hmm</think>\n\nHello' == 'Hello'
+```
+That's why plain `assert` is the norm in pytest; there's no need for special `assertEqual` methods.
+
+#### The shape of every test: Arrange, Act, Assert (AAA)
+
+```python
+def test_missing_usage_gives_zero_tokens():
+    body = completion_body({"role": "assistant", "content": "hi"}, usage=None)  # Arrange
+    resp = make_client(reply_with(body)).chat(USER_HI)                           # Act
+    assert (resp.input_tokens, resp.output_tokens) == (0, 0)                     # Assert
+```
+- **Arrange:** set up inputs and fakes.
+- **Act:** call the one thing being tested.
+- **Assert:** check the outcome.
+
+The blank lines between the three parts are deliberate. One behavior per test, and the name says which behavior, so a failure's name alone tells you what broke.
+
+#### Red → green, as it actually happened
+
+For every task, I wrote the tests first and ran them:
+- Task 1: `AttributeError: module 'ap_agent' has no attribute '__version__'` (red), then I added it (green).
+- Tasks 2–4: `ERROR during collection` (red, because the module didn't exist), then I wrote the module (green).
+
+Seeing red first proves the test can fail. A test that passes before the code exists is testing nothing.
+
+#### Test doubles: fakes, stubs, spies, mocks
+
+A **test double** stands in for a real dependency, like a stunt double. The vocabulary:
+
+| Kind | What it does | Ours |
+|---|---|---|
+| **Stub** | returns canned answers | `reply_with(body)`: the fake server always answers with `body` |
+| **Fake** | a working but simplified implementation | `FakeLLM`: really implements `chat()`, from a script |
+| **Spy** | records how it was called, to check later | `FakeLLM.calls`; the `captured` dict in `test_request_uses_temperature_0_seed_and_model` |
+| **Mock** | pre-programmed expectations, often auto-generated (`unittest.mock`) | not used yet; we prefer simple hand-written fakes because they're easier to read |
+
+**Why fake the LLM at all?** A real model is slow (seconds per call), needs the GPU, and isn't perfectly repeatable. Tests must be **fast, isolated, and deterministic** (same result every run). Otherwise people stop running them.
+
+#### `tests/fakes.py`, line by line
+
+```python
+class FakeLLM:
+    def __init__(self, responses: list[LLMResponse]):
+        self._responses = list(responses)
+        self.calls: list[dict] = []
+```
+- It takes a **script**: the replies to give, in order. `list(responses)` makes a copy, so popping from it doesn't modify the test's own list (a classic surprise bug).
+- `self.calls` records every call, which is the spy part.
+
+```python
+    def chat(self, messages, *, tools=None, response_format=None) -> LLMResponse:
+        self.calls.append({"messages": messages, "tools": tools, "response_format": response_format})
+        if not self._responses:
+            raise AssertionError("FakeLLM ran out of responses")
+        return self._responses.pop(0)
+```
+- The same signature as `LLMClient.chat`, which is why it counts as an `LLMClient` (Protocol, 6.7).
+- `pop(0)` removes and returns the first item, so replies come out in order.
+- Running out raises immediately. If code calls the model more times than the test expected, that's a bug worth failing on loudly.
+
+```python
+def make_response(content="ok", **overrides) -> LLMResponse:
+    fields = {"content": content, "tool_calls": [], "model": "fake-model", ...}
+    fields.update(overrides)
+    return LLMResponse(**fields)
+```
+- A **test data builder**: defaults for every field, so a test only spells out what it cares about: `make_response("Hi", input_tokens=10)`. `**overrides` collects any extra keyword arguments into a dict; `.update` overwrites the defaults; `LLMResponse(**fields)` unpacks the dict back into arguments.
+
+#### `test_config.py`: monkeypatch
+
+```python
+def test_defaults_point_at_local_ollama(monkeypatch):
+    for key in ["AP_LLM_BASE_URL", "AP_LLM_MODEL", "AP_LLM_API_KEY", "AP_LLM_SEED"]:
+        monkeypatch.delenv(key, raising=False)
+    s = Settings(_env_file=None)
+```
+- **Fixtures:** when a test function has a parameter named `monkeypatch`, pytest sees the name and *passes in* a ready-made helper object. Fixtures are pytest's way of providing setup to tests, and `monkeypatch` is a built-in one.
+- **monkeypatch** temporarily changes things (env vars, attributes) and **automatically undoes the change after the test**. Without that, one test's `setenv` would leak into the next test, and tests would pass or fail depending on their order. That's the worst kind of flaky test.
+  - `delenv(key, raising=False)`: remove the env var if it exists; don't complain if it doesn't.
+  - `setenv("AP_LLM_MODEL", "gpt-oss:20b")`: set one for this test only.
+- `Settings(_env_file=None)` tells pydantic-settings to ignore any real `.env` on disk, so the test checks *defaults*, not whatever your `.env` says. **A test must not depend on the machine it runs on.**
+
+What each config test proves:
+| Test | Proves |
+|---|---|
+| `test_defaults_point_at_local_ollama` | zero-config works against local Ollama |
+| `test_env_vars_override_defaults` | env vars win over defaults, and `"5"` becomes `5.0` |
+| `test_api_key_is_hidden_when_printed` | the key never shows up in `repr()`/`str()` (so not in logs) |
+| `test_env_example_file_is_valid` | the file new users copy actually loads |
+
+#### `test_llm.py`: testing the real adapter against a fake *server*
+
+This is the cleverest part. Instead of faking `OpenAICompatClient` (that would test nothing), we run the **real** class, with the real openai library, and fake only the **network**:
+
+```python
+def make_client(handler) -> OpenAICompatClient:
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
+    return OpenAICompatClient(make_settings(), http_client=http_client)
+```
+- In httpx2, a **transport** is the layer that actually sends bytes over the network. `MockTransport(handler)` replaces it: every request goes to *our Python function* `handler(request)`, which returns a response. Nothing leaves your computer.
+- So the full real path runs: our `chat()` → openai library builds the request → "sent" → our handler replies with JSON → openai parses it → our parsing code → `LLMResponse`. Only the wire is fake.
+
+```python
+def reply_with(body: dict, status: int = 200):
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, json=body)
+    return handler
+```
+- A function that *builds and returns another function*. The inner `handler` "remembers" `body` and `status` from the outer call; this is called a **closure**. It lets each test say `reply_with(some_body)` in one line.
+
+```python
+def test_request_uses_temperature_0_seed_and_model():
+    captured = {}
+    def handler(request):
+        captured["url"] = str(request.url)
+        captured["body"] = json.loads(request.content)
+        return httpx2.Response(200, json=completion_body({...}))
+    make_client(handler).chat(USER_HI)
+    assert captured["body"]["temperature"] == 0
+```
+- Here the handler is a **spy**: it saves what was sent, and then we assert on the *request*. This proves our design rules (temperature 0, seed 42, right model, no `tools` key when there are no tools) are really sent over the wire, not just written in a docstring.
+
+```python
+def test_connection_error_becomes_friendly_llm_error():
+    def handler(request):
+        raise httpx2.ConnectError("connection refused", request=request)
+    with pytest.raises(LLMError) as excinfo:
+        make_client(handler).chat(USER_HI)
+    assert "Is Ollama running?" in str(excinfo.value)
+```
+- The handler *raises* a connection error, exactly what happens when Ollama is off.
+- `with pytest.raises(LLMError) as excinfo:` means "the code inside this block **must** raise `LLMError`; if it doesn't, the test fails". Afterwards, `excinfo.value` is the exception that was raised, so we can check its message.
+- `make_settings()` sets `llm_max_retries=0`. Otherwise the openai client would retry with backoff and the test would take seconds.
+
+What each LLM test proves:
+| Test | Proves |
+|---|---|
+| `test_plain_reply_is_parsed` | text, model, token counts and latency are extracted |
+| `test_request_uses_temperature_0_seed_and_model` | the request has the right URL, model, messages, temperature 0, seed 42 |
+| `test_tool_call_arguments_are_parsed` | a tool call becomes a `ToolCall` with a parsed dict |
+| `test_bad_tool_json_does_not_crash` | broken JSON → `arguments=None`, raw text kept |
+| `test_think_block_is_stripped` | `<think>…</think>` is removed |
+| `test_missing_usage_gives_zero_tokens` | no `usage` → 0, no crash |
+| `test_connection_error_becomes_friendly_llm_error` | server down → friendly `LLMError` |
+| `test_model_not_found_becomes_friendly_llm_error` | 404 → message with `ollama pull <model>` |
+| `test_fake_llm_returns_scripted_responses_in_order` | the test double itself works (a broken fake would make other tests lie) |
+
+#### `test_cli.py`: CliRunner and swapping `get_llm`
+
+```python
+runner = CliRunner()
+
+def use_fake_llm(monkeypatch, llm) -> None:
+    monkeypatch.setattr("ap_agent.cli.get_llm", lambda *args, **kwargs: llm)
+```
+- `CliRunner().invoke(app, ["hello"])` runs the command **in-process**, as if you typed `ap hello`, and captures `result.output` (what was printed) and `result.exit_code`.
+- `monkeypatch.setattr("ap_agent.cli.get_llm", ...)` replaces the name `get_llm` *inside the `cli` module* for this test only. Note it's `ap_agent.cli.get_llm`, not `ap_agent.llm.get_llm`: `cli.py` did `from ap_agent.llm import get_llm`, which copied the name into `cli`'s namespace, and that copy is what `hello()` looks up. **Rule: patch where the name is used, not where it's defined.** Getting this wrong is the most common mocking mistake.
+- `lambda *args, **kwargs: llm` is a tiny anonymous function that accepts any arguments and returns our fake.
+
+```python
+class BrokenLLM:
+    def chat(self, messages, **kwargs):
+        raise LLMError("Can't reach the model server at http://x/v1. Is Ollama running?")
+
+def test_hello_server_down_exits_1_with_friendly_message(monkeypatch):
+    use_fake_llm(monkeypatch, BrokenLLM())
+    result = runner.invoke(app, ["hello"])
+    assert result.exit_code == 1
+    assert "Is Ollama running?" in result.output
+    assert "Traceback" not in result.output
+```
+- A second, tiny fake that always fails. It tests the CLI's error handling without needing Ollama to actually be off.
+- The three asserts pin down the user-facing contract: it fails (exit 1), explains why, and shows no scary traceback.
+
+Notice the **layering**: `test_llm.py` proves "server down → `LLMError`", and `test_cli.py` proves "`LLMError` → friendly exit 1". Together they cover the whole path, and each test file only tests its own layer.
+
+#### What we did NOT test (on purpose)
+
+- The real model's answers. That's not a unit test's job; it's what the bake-off and the evals (milestone 7) are for. Unit tests check *our code*; evals check *the model's behavior*.
+- The openai library's internals. We trust well-used libraries and test our use of them.
+
+### 6.10 `scripts/smoke_test.py`: the bake-off (results in the next entry)
+
+**High level:** for each model you name, it runs three checks a few times and prints a Markdown table:
+- **chat:** can it follow an exact instruction ("reply with exactly: pong")?
+- **tool call:** given a `get_purchase_order` tool and "Look up PO-1001", does it call that tool with `{"po_number": "PO-1001"}`?
+- **structured output:** given a JSON schema, does it reply with JSON that matches (vendor contains "Acme", total = 1250.0)?
+
+It also asks Ollama which context length the model was actually loaded with, which checks that your `OLLAMA_CONTEXT_LENGTH` setting worked.
+
+**Low-level highlights:**
+- `PO_TOOL` is a **tool definition**: a name, a description, and a **JSON Schema** for the parameters. This is exactly what the model sees; it decides whether to call the tool based on the name and description. (Milestone 3 goes deep on this.)
+- `InvoiceSummary(BaseModel)` + `model_json_schema()`: Pydantic generates the JSON Schema from the class. Then `model_validate_json()` checks the reply against the same class, so one definition does both jobs.
+- `CHECKS` is a list of tuples `(name, messages, kwargs, check_function)`. Functions are values in Python and can be stored in lists. The loop is generic: adding a check means adding one tuple. This is called **data-driven** design.
+- `result.passes[name] += ok` works because `True` counts as 1 and `False` as 0.
+- `get_settings().model_copy(update={"llm_model": model})` makes a copy of the settings with only the model changed, without modifying the cached original.
+- An `LLMError` is printed and counted as a fail, and the script **keeps going**. A bake-off should report on every model even if one is broken.
+- `if __name__ == "__main__": main()`: Python sets `__name__` to `"__main__"` only when a file is run directly. So `main()` runs for `python scripts/smoke_test.py` but not if another file imports it.
+
+### 6.11 Vocabulary
+
+Token, context window, chat roles (system/user/assistant/tool), temperature, seed, entry point, lockfile / reproducible build, dev dependency, linter vs formatter, single source of truth, 12-factor config, fail fast, SecretStr / secure by default, adapter pattern, dataclass, immutable, Protocol / structural typing, keyword-only argument, dependency injection, factory function, exception hierarchy / chaining, graceful degradation, regular expression (non-greedy), list comprehension, stdout vs stderr, exit code, test / test suite, regression, pytest collection, assert rewriting, Arrange-Act-Assert, fixture, monkeypatch, test double (stub, fake, spy, mock), transport, closure, `pytest.raises`, "patch where it's used", unit test vs eval, data-driven design.
+
+### 6.12 Check yourself
+
+1. You set `AP_LLM_MODEL=gpt-oss:20b` in your terminal *and* `AP_LLM_MODEL=qwen3:14b` in `.env`. Which model does `ap hello` use, and why?
+2. Why does `LLMResponse` use `frozen=True`? Name one bug it prevents.
+3. In `chat()`, what would happen if `except openai.APIError` were moved *above* `except openai.NotFoundError`?
+4. `FakeLLM` never says `class FakeLLM(LLMClient)`. Why can it still be used wherever an `LLMClient` is expected?
+5. In `test_cli.py`, why do we patch `ap_agent.cli.get_llm` and not `ap_agent.llm.get_llm`? What would happen if we patched the wrong one?
+6. `test_llm.py` fakes the *network*, not the `OpenAICompatClient` class. What would we lose if we faked the class instead?
+7. Why does `monkeypatch` undo its changes after each test? Describe the bug you'd get if it didn't.
+8. A test passes the very first time you run it, before you wrote any code. What should you suspect?
+9. What's the difference between a unit test and an eval? Which one would catch "the model started approving duplicate invoices"?

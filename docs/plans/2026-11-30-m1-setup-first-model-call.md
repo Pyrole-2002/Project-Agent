@@ -6,7 +6,9 @@
 
 **Architecture:** `config.py` loads settings from env / `.env` (pydantic-settings). `llm.py` is the only module that talks to a model: it wraps the `openai` client pointed at Ollama's OpenAI-compatible endpoint and returns our own small `LLMResponse` type, behind an `LLMClient` Protocol so tests inject a `FakeLLM`. `cli.py` (typer) exposes `ap hello`. `scripts/smoke_test.py` runs the bake-off.
 
-**Tech Stack:** Python 3.13, uv, openai, pydantic v2, pydantic-settings, typer, pytest, ruff, httpx (test transport), Ollama.
+**Tech Stack:** Python 3.13, uv, openai (v3.60, which uses httpx2), pydantic v2, pydantic-settings, typer, pytest, ruff, httpx2 (test transport), Ollama.
+
+> **Build note (2026-11-30):** Tasks 1–4 built. Deviations: `httpx2` replaces `httpx` everywhere (the installed openai v3 uses it); `__version__` is read from package metadata; ruff excludes `docs/`; the code walkthrough became LEARNING Entry 6, so Task 6's entry is now Entry 7.
 
 **Spec:** `docs/design/2026-11-30-ap-invoice-agent-design.md` (sections 3, 5.2, 5.3, 5.9, 6 row 1, 8)
 
@@ -245,6 +247,6 @@ def test_hello_server_down_exits_1_without_traceback(monkeypatch):
 ### Task 6: Docs for the milestone
 
 **Files:**
-- Modify: `README.md` (Quickstart: install uv + Ollama, set context length, `ollama pull`, `cp .env.example .env`, `uv sync`, `uv run ap hello`, `uv run pytest`), `docs/PROJECT_LOG.md` (M1 done, status, next steps → M2), `docs/LEARNING.md` (append Entry 6: tokens, chat messages/roles, API call anatomy, temperature/seed, local inference and VRAM, uv/lockfiles, src layout, pydantic-settings, Protocols & DI, mocking HTTP, CLI design and exit codes, bake-off results and how to read them; vocabulary; check-yourself questions).
+- Modify: `README.md` (Quickstart: install uv + Ollama, set context length, `ollama pull`, `cp .env.example .env`, `uv sync`, `uv run ap hello`, `uv run pytest`), `docs/PROJECT_LOG.md` (M1 done, status, next steps → M2), `docs/LEARNING.md` (append Entry 7: tokens, chat messages/roles, API call anatomy, temperature/seed, local inference and VRAM, uv/lockfiles, src layout, pydantic-settings, Protocols & DI, mocking HTTP, CLI design and exit codes, bake-off results and how to read them; vocabulary; check-yourself questions).
 
-- [ ] **Step 1:** Write the docs. **Step 2:** `uv run pytest` and ruff one last time. **Step 3: Commit (owner)** — `docs: milestone 1 quickstart, log, and learning entry 6`.
+- [ ] **Step 1:** Write the docs. **Step 2:** `uv run pytest` and ruff one last time. **Step 3: Commit (owner)** — `docs: milestone 1 quickstart, log, and learning entry 7`.
