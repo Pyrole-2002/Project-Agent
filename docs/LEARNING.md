@@ -313,3 +313,62 @@ Design doc / RFC, non-goal, anti-goal, defense in depth, baseline, separation of
 2. Your agent catches every real problem but also flags half the clean invoices. Is precision or recall low? Which matters more for a demo to a finance team, and why do both matter?
 3. Why test the agent loop with a FakeLLM instead of the real model?
 4. Your agent suddenly ignores a rule in the system prompt on long invoices only. What's the first thing you'd check?
+
+---
+
+## Entry 5 (2026-11-30): From design to implementation plan
+
+You approved the design. Before writing code, I wrote an **implementation plan** for milestone 1: `docs/plans/2026-11-30-m1-setup-first-model-call.md`. This entry explains what a plan is and the practices built into it.
+
+### 5.1 Design doc vs implementation plan
+
+- The **design doc** says *what* we're building and *why*: goals, the flow, the rules. It changes rarely.
+- The **implementation plan** says *how*, broken into small steps: which files, which function names and signatures, which tests. Each milestone gets one.
+
+Why bother? When the plan fixes the names and interfaces up front, the pieces fit together. Without it, `chat()` in one file and `send_chat()` in another becomes a bug. On a team, a plan also lets several people (or AI agents) work at once without stepping on each other.
+
+### 5.2 Tasks, interfaces, and "done when"
+
+The plan has 6 tasks. Each one ends in something you can test on its own: scaffold → settings → LLM adapter → CLI → bake-off → docs. Every task lists:
+- **Files** it creates or changes.
+- **Interfaces:** what it **consumes** from earlier tasks and **produces** for later ones (exact names and types). This is a contract between parts of the code.
+- **Steps**, each with a check (a test or a command with its expected output).
+
+### 5.3 TDD (test-driven development)
+
+Each code task follows **red → green → refactor**:
+1. **Red:** write a test for the behavior you want, then run it and watch it *fail*. A test you've never seen fail might not test anything.
+2. **Green:** write the minimum code to make it pass.
+3. **Refactor:** clean up while the tests keep you safe.
+
+The test also documents the behavior. For example, `test_bad_tool_json_does_not_crash` tells future you that this case was thought about.
+
+### 5.4 "Review focus": designing for the unhappy path
+
+A spec describes what should happen. Real software also meets inputs the spec never mentions. The plan names the five most likely to bite in M1 and gives each one a test:
+1. Ollama isn't running → a friendly message, not a 40-line traceback.
+2. The model isn't downloaded → tell the user the exact fix (`ollama pull <model>`).
+3. A small model writes broken JSON for tool arguments → don't crash; keep the raw text so the agent can ask again.
+4. "Thinking" models put `<think>…</think>` in their answer → strip it.
+5. A server leaves out token counts → record 0 instead of crashing.
+
+The industry name for this mindset is **defensive programming** at the boundary. Anything coming from outside your code (a network, a model, a user, a file) can be wrong, so you check it there.
+
+### 5.5 Don't hand-roll what the library already does
+
+The plan uses the `openai` client's built-in retries (`max_retries`, with **exponential backoff**: wait 0.5 s, then 1 s, then 2 s…) instead of writing our own retry loop. Rule of thumb: well-used libraries have already fixed the edge cases you haven't thought of yet.
+
+### 5.6 Small commits with Conventional Commit messages
+
+Each task ends in a commit (you run the commands): `build:` for tooling, `feat:` for features, `docs:` for docs. Small commits make history readable and make it easy to undo one thing without undoing everything.
+
+### 5.7 Vocabulary
+
+Implementation plan, interface / contract, TDD, red-green-refactor, unhappy path, defensive programming, exponential backoff, mocking (faking a dependency in tests; we'll fake the HTTP layer with `httpx.MockTransport`).
+
+### 5.8 Check yourself
+
+1. Why write the test *before* the code, and why run it to watch it fail first?
+2. Task 4 (the CLI) uses `get_llm`, which Task 3 produces. If Task 3 renamed it to `make_llm` without updating the plan, what would break, and when would you find out?
+3. Name two "unhappy path" inputs for a feature you've built before that the spec never mentioned.
+4. Why use the library's retries instead of a `for` loop with `time.sleep`?

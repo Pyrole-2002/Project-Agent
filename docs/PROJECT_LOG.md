@@ -14,7 +14,7 @@ Purpose: keep track of where the project is, what was decided, and why, so any f
 
 ## Current status
 
-**Phase:** Design review. Full design written at `docs/design/2026-11-30-ap-invoice-agent-design.md` (10 milestones). Waiting on owner approval; then write the implementation plan for milestone 1.
+**Phase:** Milestone 1 planned. Design approved by owner 2026-11-30. M1 implementation plan: `docs/plans/2026-11-30-m1-setup-first-model-call.md` (6 tasks). Waiting on owner to review the plan, pick an execution method, and OK the model downloads.
 
 Ollama v0.40.19 is installed (2026-11-30), with no models pulled yet. Its folder isn't on PATH in Claude's shell yet; use `$env:LOCALAPPDATA\Programs\Ollama\ollama.exe` or a new terminal.
 
@@ -23,8 +23,8 @@ Ollama v0.40.19 is installed (2026-11-30), with no models pulled yet. Its folder
 | # | Milestone | Status | Date |
 |---|-----------|--------|------|
 | 0 | Kickoff: research Zamp, set up the two docs, start brainstorming | done | 2026-11-29 |
-| 0.5 | Decide what the agent does, the stack, the scope; write the design | done, awaiting approval | 2026-11-30 |
-| 1 | Setup + first model call + model bake-off | not started | |
+| 0.5 | Decide what the agent does, the stack, the scope; write the design | done, approved by owner | 2026-11-30 |
+| 1 | Setup + first model call + model bake-off | planned | 2026-11-30 |
 | 2 | Domain models + mock ERP + synthetic invoices | not started | |
 | 3 | Deterministic checks + tool registry | not started | |
 | 4 | Extraction (PDF → validated Invoice) | not started | |
@@ -54,6 +54,8 @@ Ollama v0.40.19 is installed (2026-11-30), with no models pulled yet. Its folder
 
 ## Next steps
 
-1. Owner approves the design (or corrects it) and commits it.
-2. Write the milestone 1 implementation plan (writing-plans), then build it.
-3. Model candidates for the bake-off: Qwen3 14B, Qwen3.5 9B, gpt-oss 20B (confirm Ollama tags at setup). Set `OLLAMA_CONTEXT_LENGTH=16384`.
+1. Owner reviews the M1 plan, picks an execution method (native vs subagent-driven), and OKs the model downloads (~28 GB total from the Ollama registry).
+2. Build M1 Tasks 1–4 (no downloads needed), then Task 5 (bake-off) and Task 6 (docs).
+3. Model candidates for the bake-off: Qwen3 14B, Qwen3.5 9B, gpt-oss 20B (confirm Ollama tags at setup). Owner sets `OLLAMA_CONTEXT_LENGTH=16384` (a user env var, so the owner runs it).
+
+Plan-level calls I made (owner can override): default retries come from the openai client's built-in `max_retries` rather than a hand-written loop; `FakeLLM` lives in `tests/fakes.py`; settings use the `AP_` env prefix; the bake-off is a script (`scripts/smoke_test.py`), not a CLI command.
