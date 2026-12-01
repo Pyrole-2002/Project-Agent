@@ -1,5 +1,7 @@
 """Test doubles: stand-ins for real components so tests run fast, offline, and repeatably."""
 
+import copy
+
 from ap_agent.llm import LLMResponse
 
 
@@ -11,7 +13,7 @@ class FakeLLM:
     """
 
     def __init__(self, responses: list[LLMResponse]):
-        self._responses = list(responses)  # copy, so we don't mutate the caller's list
+        self._responses = list(responses)  # copy, so we don't change the caller's list
         self.calls: list[dict] = []
 
     def chat(
@@ -21,9 +23,9 @@ class FakeLLM:
         tools: list[dict] | None = None,
         response_format: dict | None = None,
     ) -> LLMResponse:
-        self.calls.append(
-            {"messages": messages, "tools": tools, "response_format": response_format}
-        )
+        call = {"messages": messages, "tools": tools, "response_format": response_format}
+        # deepcopy = a snapshot. Without it, messages the caller adds LATER would show up here.
+        self.calls.append(copy.deepcopy(call))
         if not self._responses:
             raise AssertionError("FakeLLM ran out of responses")
         return self._responses.pop(0)
@@ -35,6 +37,7 @@ def make_response(content: str | None = "ok", **overrides) -> LLMResponse:
         "content": content,
         "tool_calls": [],
         "model": "fake-model",
+        "finish_reason": "stop",
         "input_tokens": 0,
         "output_tokens": 0,
         "latency_ms": 0.0,

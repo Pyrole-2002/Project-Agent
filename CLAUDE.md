@@ -11,4 +11,6 @@ Practice project: building an AI agent to prepare for a 6-hour Zamp (zamp.ai) ha
 
 Never run git commands (not even `git status`). Give the owner the exact commands in chat, one PowerShell block per command, and explain what each does.
 
+Never put a co-author line (`Co-Authored-By`, or any other AI attribution) in commit messages.
+
 When asking the owner questions, give enough context that they can answer without asking follow-ups.

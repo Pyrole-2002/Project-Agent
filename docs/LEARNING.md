@@ -1023,3 +1023,984 @@ Token, context window, chat roles (system/user/assistant/tool), temperature, see
 7. Why does `monkeypatch` undo its changes after each test? Describe the bug you'd get if it didn't.
 8. A test passes the very first time you run it, before you wrote any code. What should you suspect?
 9. What's the difference between a unit test and an eval? Which one would catch "the model started approving duplicate invoices"?
+
+---
+
+## Entry 7 (2026-12-01): Entry 6 again, slower (replaces 6.4 to 6.10)
+
+Entry 6 explained too much at once and used words it hadn't taught yet. **Skip sections 6.4 to 6.10 and read this instead.** (They stay in the file because this document is append-only.)
+
+How this entry works:
+- **Part A** teaches the 12 Python ideas our code uses, one at a time, with tiny examples.
+- **Part B** walks through our real code using only those ideas.
+- **Part C** teaches testing from zero.
+
+How to read it: open a terminal in the project folder, run `uv run python`, and paste the examples in. Change something, guess what will happen, then check. A comment like `# -> 8` shows what that line prints. You don't have to do it all in one sitting. If you already know an idea in Part A, skip it.
+
+---
+
+### Part A: the 12 Python ideas
+
+#### A1. Passing arguments by position or by name
+
+```python
+def total(price, quantity=1):
+    return price * quantity
+
+print(total(10))                    # -> 10
+print(total(10, 3))                 # -> 30
+print(total(price=10, quantity=3))  # -> 30
+```
+
+- `quantity=1` in the `def` line is a **default**: used when the caller doesn't give one.
+- `total(10, 3)` passes by **position**: first value to `price`, second to `quantity`.
+- `total(price=10, quantity=3)` passes by **name** (a "keyword argument"). It's longer but you can't mix the two up.
+
+Sometimes we want to *force* the caller to use names. A lone `*` does that: everything after it must be named.
+
+```python
+def pay(amount, *, currency):
+    return f"{amount} {currency}"
+
+print(pay(50, currency="USD"))  # -> 50 USD
+```
+
+`pay(50, "USD")` would be an error. **In our project:** `chat(messages, *, tools=None, ...)`.
+
+#### A2. `**`: packing and unpacking named arguments
+
+`**` in a **call** opens up a dict and passes each entry as a named argument:
+
+```python
+def pay(amount, currency):
+    return f"{amount} {currency}"
+
+details = {"amount": 50, "currency": "USD"}
+print(pay(**details))  # -> 50 USD
+```
+
+`pay(**details)` is exactly the same as writing `pay(amount=50, currency="USD")`.
+
+`**` in a **def** does the opposite: it collects any extra named arguments into a dict:
+
+```python
+def show(**anything):
+    return anything
+
+print(show(a=1, b=2))  # -> {'a': 1, 'b': 2}
+```
+
+**In our project:** `create(..., **optional)` adds `tools` only when we have some.
+
+#### A3. Type hints
+
+```python
+def total(price: float, quantity: int = 1) -> float:
+    return price * quantity
+
+print(total(2.5, 4))  # -> 10.0
+```
+
+`price: float` says "this should be a float", and `-> float` says "this returns a float". Python itself **ignores** them when running. They're labels for humans and for your editor, which can warn you about mistakes.
+
+`str | None` means "either a string, or None". `None` is Python's "nothing here".
+
+#### A4. Classes: a blueprint for objects
+
+A **class** bundles data together with the functions that use it.
+
+```python
+class Account:
+    def __init__(self, owner):
+        self.owner = owner
+        self.balance = 0
+
+    def deposit(self, amount):
+        self.balance = self.balance + amount
+
+a = Account("Asha")
+a.deposit(50)
+print(a.owner, a.balance)  # -> Asha 50
+```
+
+- `Account` is the blueprint. `Account("Asha")` builds one real object from it.
+- `__init__` runs automatically when an object is built. It sets up the starting data.
+- `self` means "this particular object". `self.balance` is *this* account's balance. You never pass `self` yourself; Python does it.
+- A function inside a class is called a **method**.
+
+#### A5. Dataclasses: classes that only hold data
+
+Many classes just store values. `@dataclass` writes `__init__` for you:
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Payment:
+    vendor: str
+    amount: float
+
+p = Payment(vendor="Acme", amount=50.0)
+print(p.amount)                      # -> 50.0
+print(p == Payment("Acme", 50.0))    # -> True
+```
+
+- Two payments with the same values count as equal. With a normal class they wouldn't.
+- `frozen=True` means it can't be changed afterwards. `p.amount = 99` gives an error. That's good for records of things that already happened.
+
+**In our project:** `LLMResponse` (one reply from the model) and `ToolCall` (one request to use a tool).
+
+#### A6. Inheritance: "is a kind of"
+
+```python
+class Animal:
+    def breathe(self):
+        return "in, out"
+
+class Dog(Animal):
+    def speak(self):
+        return "woof"
+
+d = Dog()
+print(d.speak())    # -> woof
+print(d.breathe())  # -> in, out
+```
+
+`class Dog(Animal)` means "a Dog is a kind of Animal", so Dog gets everything Animal can do for free. Animal is the **parent** and Dog is the **child**.
+
+**In our project:** `class Settings(BaseSettings)`. `BaseSettings` comes from a library and already knows how to read settings. We only list which settings we have.
+
+#### A7. Errors: raising and catching
+
+When something goes wrong, Python **raises** an exception. If nobody **catches** it, the program stops and prints a long message called a **traceback**.
+
+```python
+try:
+    number = int("hello")
+except ValueError:
+    print("that was not a number")  # -> that was not a number
+```
+
+Python tries the code under `try`. If a `ValueError` happens, it jumps to `except` instead of crashing.
+
+You can make your own kind of error, and raise it:
+
+```python
+class PaymentError(Exception):
+    pass
+
+def pay(amount):
+    if amount < 0:
+        raise PaymentError("amount can't be negative")
+
+try:
+    pay(-5)
+except PaymentError as e:
+    print(e)  # -> amount can't be negative
+```
+
+`class PaymentError(Exception)` uses inheritance (A6): "a PaymentError is a kind of Exception". `as e` gives the caught error a name so we can print it.
+
+#### A8. Error families: why the order of `except` matters
+
+Catching a parent also catches its children. Python checks from top to bottom and uses the **first** one that fits.
+
+```python
+class ServerError(Exception):
+    pass
+
+class NotFound(ServerError):
+    pass
+
+try:
+    raise NotFound()
+except ServerError:
+    print("some server problem")  # -> some server problem
+except NotFound:
+    print("not found")
+```
+
+We raised `NotFound`, but the first `except` caught it, because NotFound *is a kind of* ServerError. The specific message never ran. **So the most specific error goes first.**
+
+#### A9. Functions are values
+
+A function can be stored in a variable, put in a list, or passed to another function, like a number can. Without the `()` you have the function itself; with `()` you run it.
+
+```python
+def shout(text):
+    return text.upper()
+
+f = shout
+print(f("hi"))  # -> HI
+```
+
+`lambda` makes a tiny function with no name. These two are the same:
+
+```python
+def double(x):
+    return x * 2
+
+double_too = lambda x: x * 2
+print(double(4), double_too(4))  # -> 8 8
+```
+
+A function can also build and return another function. The inner one remembers the values from when it was built:
+
+```python
+def make_greeter(greeting):
+    def greet(name):
+        return f"{greeting}, {name}"
+    return greet
+
+hello = make_greeter("Hello")
+namaste = make_greeter("Namaste")
+print(hello("Asha"))    # -> Hello, Asha
+print(namaste("Asha"))  # -> Namaste, Asha
+```
+
+A function that remembers like this is called a **closure**. Our tests use one.
+
+#### A10. Decorators: the `@` line above a function
+
+A decorator takes the function below it and adds something to it. You rarely need to write one; you need to know what the ones you use do.
+
+```python
+from functools import lru_cache
+
+@lru_cache
+def load():
+    print("loading...")
+    return 42
+
+print(load())
+print(load())
+# -> loading...
+# -> 42
+# -> 42
+```
+
+`load()` was called twice but "loading..." printed once. `@lru_cache` remembers the first answer and hands it back next time.
+
+| Decorator in our code | What it adds |
+|---|---|
+| `@dataclass` | writes `__init__` and `==` for you (A5) |
+| `@lru_cache` | remembers the answer |
+| `@app.command()` | turns the function into a terminal command |
+| `@pytest.mark.parametrize` | runs one test many times with different inputs |
+
+#### A11. JSON: data as text
+
+Programs send each other **text**. JSON is a standard way to write lists and dicts as text. `json.loads` turns JSON text into Python data, and `json.dumps` does the reverse.
+
+```python
+import json
+
+data = json.loads('{"po_number": "PO-1001"}')
+print(data["po_number"])  # -> PO-1001
+
+try:
+    json.loads('{"po_number": PO-1001')
+except json.JSONDecodeError:
+    print("broken JSON")  # -> broken JSON
+```
+
+Models write JSON one piece at a time, so they sometimes get it wrong. We must always be ready for that second case.
+
+#### A12. Three shortcuts you'll see a lot
+
+**`x or y`** gives `y` when `x` is empty or None:
+
+```python
+print(None or [])     # -> []
+print([1, 2] or [])   # -> [1, 2]
+```
+
+**One-line if:** `A if condition else B`:
+
+```python
+usage = None
+print("has usage" if usage else "no usage")  # -> no usage
+```
+
+**List comprehension:** build a list in one line. These two do the same thing:
+
+```python
+names = ["acme", "bolt"]
+
+result = []
+for n in names:
+    result.append(n.upper())
+print(result)  # -> ['ACME', 'BOLT']
+
+print([n.upper() for n in names])  # -> ['ACME', 'BOLT']
+```
+
+---
+
+### Part B: our code, using only those ideas
+
+The code changed a little since Entry 6 (Entry 8 explains why). What you read here matches the files as they are now. Open each file beside this text. Numbers like (A5) point back to the idea in Part A.
+
+#### B0. The story in one picture
+
+Think of a restaurant where the kitchen speaks another language.
+
+| File | Role | Job |
+|---|---|---|
+| `cli.py` | the **customer** | asks for something, shows what came back |
+| `llm.py` | the **waiter** | the only one who speaks to the kitchen; translates both ways |
+| Ollama | the **kitchen** | runs the model and produces an answer |
+| `config.py` | the **waiter's notebook** | which kitchen, which dish, how long to wait |
+
+If the restaurant switches kitchens, only the notebook changes. The customer never notices. That's the whole reason for this structure: at the hackathon, switching from Ollama to their provider should mean editing `.env`, not rewriting code.
+
+#### B1. `config.py`: the notebook
+
+**The problem it solves.** The model's address, its name and the secret key differ between your laptop and the hackathon. If they were typed inside the code, you'd have to edit the code each time, and your secret key could end up on GitHub.
+
+**The solution: environment variables.** These are named values that live *outside* your program, in your terminal or operating system. You already used one: `OLLAMA_CONTEXT_LENGTH`. A `.env` file is just a text file with lines like `AP_LLM_MODEL=gpt-oss:20b`, for convenience.
+
+**The code:**
+
+```python
+class Settings(BaseSettings):
+```
+
+Our class is a kind of `BaseSettings` (A6). That parent class, from a library called Pydantic, does the work: it reads the environment variables and checks them. We only describe which settings exist.
+
+```python
+        env_prefix="AP_",
+        env_file=".env",
+```
+
+- Every variable name starts with `AP_`, so ours can't clash with another program's.
+- Also look in a file called `.env`.
+
+```python
+    llm_seed: int = Field(default=42, description="Fixed seed for repeatable outputs.")
+```
+
+One line per setting. Read it as: "a setting called `llm_seed`; it must be a whole number (`int`); if nobody sets it, use 42." Pydantic takes the name, makes it upper case, adds the prefix, and looks for `AP_LLM_SEED`.
+
+Some lines have extra rules. `gt=0` means **g**reater **t**han 0. `ge=0` means **g**reater than or **e**qual to 0. `min_length=1` means not empty. A wrong value is reported right at the start, instead of causing a strange failure later.
+
+Which value wins if it's set in several places? The first one found in this order:
+1. a value given directly in code (our tests do this)
+2. an environment variable
+3. the `.env` file
+4. the default
+
+```python
+    llm_api_key: SecretStr = Field(
+```
+
+`SecretStr` is a string wearing a mask. If you print it you get `**********`. You must deliberately ask for the real value with `.get_secret_value()`. So a key can't slip into a log by accident.
+
+```python
+    @field_validator("llm_base_url")
+    @classmethod
+    def check_url(cls, value: str) -> str:
+        parts = urlsplit(value)  # splits a URL into its pieces: scheme, hostname, port, ...
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError("must look like http://host/v1 or https://host/v1")
+```
+
+A **validator** is our own extra rule. `@field_validator("llm_base_url")` is a decorator (A10) that tells Pydantic "run this function on that setting". It either returns the value (fine) or raises an error (not fine). Don't worry about `@classmethod` and `cls`; Pydantic requires them, and that's all you need to know for now.
+
+```python
+@lru_cache
+def get_settings() -> Settings:
+    """Load settings once and reuse them (reading .env on every call would be wasteful)."""
+    return Settings()
+```
+
+The first call reads the settings. Later calls get the same answer from memory (A10).
+
+#### B2. `llm.py`: the waiter
+
+Read this file from top to bottom in five pieces.
+
+**Piece 1: our own types.** Two dataclasses (A5).
+
+```python
+@dataclass(frozen=True)
+class ToolCall:
+    """The model asking us to run one of our tools."""
+```
+
+`LLMResponse` is "one reply from the model": the text, any tool requests, how many tokens, how long it took. `ToolCall` is "the model asking us to run something". A model can't run anything itself. It can only *ask*, in writing. Our code decides whether to do it.
+
+**Piece 2: our own error.**
+
+```python
+class LLMError(Exception):
+    """Something went wrong talking to the model. The message is safe to show a user."""
+```
+
+As in A7. The openai library has about ten kinds of errors. The waiter translates all of them into this **one**, so the customer (`cli.py`) only has to know about one.
+
+**Piece 3: the job description.**
+
+```python
+class LLMClient(Protocol):
+    """Anything with this chat() method can be used as the app's LLM (a real one or a fake)."""
+```
+
+A `Protocol` is a job description: "to work here as an LLM, you must have a `chat` method that takes these things and returns an `LLMResponse`." The real client fits it. So does `FakeLLM` in our tests. Neither has to be related to the other; they just both fit the description. The `...` at the end of it means "no code here, this is only a description".
+
+**Piece 4: the shape of a proper reply.** A server can send us *anything*: an error page, half a message, nonsense. So before using a reply we check it, with Pydantic again:
+
+```python
+class _Reply(BaseModel):
+    choices: list[_Choice] = Field(min_length=1)
+    model: str | None = None
+    usage: _Usage | None = None
+```
+
+Read it as: "a proper reply has a list of choices with at least one in it. It may have a model name and it may have token counts." `_Choice`, `_Message` and the others describe the parts inside it. The `_` at the start of a name is a habit meaning "only used inside this file".
+
+**Piece 5: the client itself.** The method `chat` is short, because it hands the work to two helpers:
+
+```python
+        start = time.perf_counter()
+        raw_reply = self._send(messages, tools, response_format)
+        latency_ms = (time.perf_counter() - start) * 1000
+        return self._to_response(raw_reply, latency_ms)
+```
+
+1. Look at the stopwatch.
+2. `_send`: send the request and get the raw reply back.
+3. Look at the stopwatch again. The difference is in seconds; times 1000 gives milliseconds.
+4. `_to_response`: check the reply and convert it to our own type.
+
+**Inside `_send`:**
+
+```python
+        optional = {}  # only send these when given: some servers reject "tools": null
+        if tools is not None:
+            optional["tools"] = tools
+```
+
+Start with an empty dict, and add `tools` only if we have some. Later, `**optional` opens it up into named arguments (A2).
+
+```python
+            reply = self._client.chat.completions.with_raw_response.create(
+                model=model,
+                messages=messages,
+                temperature=0,  # always pick the most likely next token
+                seed=self._settings.llm_seed,
+                **optional,
+            )
+```
+
+This one call sends the request over the network and waits. That long dotted name is just how the openai library is organized, like folders inside folders.
+
+```python
+        except openai.APITimeoutError as e:
+            seconds = self._settings.llm_timeout_s
+            raise LLMError(f"The model server didn't answer within {seconds:g} seconds.") from e
+        except openai.APIConnectionError as e:
+            raise LLMError(f"Can't reach the model server at {url}. Is Ollama running?") from e
+```
+
+Catch the library's error, and raise ours with a message a human can act on (A7). The order matters (A8): a timeout *is a kind of* connection error. If the second one came first, it would catch timeouts too and say "Is Ollama running?" when the real problem was slowness.
+
+`from e` means "and remember the original error", which helps when debugging.
+
+**Inside `_to_response`:**
+
+```python
+            reply = _Reply.model_validate_json(raw_reply)
+        except ValidationError as e:
+```
+
+Compare the raw reply with the shape from Piece 4. If it doesn't fit, whatever the reason, it becomes one clear `LLMError`. After this line we know the reply is well-formed, so the rest of the function can be simple.
+
+```python
+            tool_calls=[_to_tool_call(tc) for tc in choice.message.tool_calls or []],
+```
+
+Two shortcuts from A12 together: "take the list of tool calls (or an empty list if there are none), and convert each one."
+
+**The helpers.** Some models write their private reasoning before the answer, like `<think>hmm...</think>Hello`. We keep only the answer:
+
+```python
+    if "</think>" in content:
+        answer = content.split("</think>")[-1]  # the part after the last closing tag
+        return answer.lstrip()
+```
+
+`split` cuts the text into a list at each `</think>`. `[-1]` is the last piece. `lstrip()` removes blank space from the start. Try it:
+
+```python
+pieces = "<think>hmm</think>\n\nHello".split("</think>")
+print(pieces)               # -> ['<think>hmm', '\n\nHello']
+print(pieces[-1].lstrip())  # -> Hello
+```
+
+(Entry 6 used a "regular expression" here. This does the job better and is easier to read.)
+
+```python
+    try:
+        parsed = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):  # broken JSON, a silly number, or endless nesting
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    return None  # valid JSON such as [1, 2], but not named arguments
+```
+
+The model's arguments arrive as JSON text (A11), and it may be broken. If it is, we return `None` rather than crash. `isinstance(parsed, dict)` asks "is this a dict?". `parse_constant` names a function to call if the JSON contains `NaN` ("not a number"), and ours refuses it.
+
+**Finally, `get_llm()`** is the front door. It loads the settings and builds the client. Everyone who needs a model asks here, which gives tests one single place to swap in a fake.
+
+#### B3. `cli.py`: the customer
+
+CLI means **command-line interface**: a program you use by typing commands. The library **Typer** turns a normal function into a command:
+
+```python
+@app.command()
+def hello(
+    prompt: str = typer.Option("Say hello in one short sentence.", help="What to ask the model."),
+) -> None:
+```
+
+- `@app.command()` (A10) makes `hello` available as `ap hello`.
+- The parameter `prompt` automatically becomes the option `--prompt`, with that default.
+
+```python
+    try:
+        llm = get_llm()
+        resp = llm.chat([{"role": "user", "content": prompt}])
+    except LLMError as e:
+        typer.echo(f"Error: {e}", err=True)  # err=True prints to stderr, the channel for errors
+        raise typer.Exit(code=1) from None  # exit code 1 means "failed"
+```
+
+Ask for a model, then send it one message. If anything goes wrong, print one friendly line and stop. Two terms:
+
+- **stdout and stderr:** a program has two output channels, one for results (stdout) and one for problems (stderr). Both normally appear in your terminal, but they can be separated, so someone saving your results to a file doesn't get error messages mixed in.
+- **exit code:** a number every program leaves behind when it ends. 0 means success, anything else means failure. Other programs check it. In PowerShell, type `$LASTEXITCODE` to see the last one.
+
+`from None` means "don't show the original error", the opposite of `from e`. Here a user is reading, not a developer.
+
+```python
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
+```
+
+**Encoding** is the rule for turning letters into bytes. Windows sometimes uses an old one that has no emoji, so printing 😀 would crash. UTF-8 has every character.
+
+---
+
+### Part C: testing, from zero
+
+#### C1. You already test; this just automates it
+
+Say you write this:
+
+```python
+def add_tax(price):
+    return price * 1.10
+
+print(add_tax(100))  # -> 110.00000000000001
+```
+
+You run it, look at the number, and think "yes, about 110, fine". That *is* a test. The problem is that **you** have to look, every time, after every change, for every function. A test is a small program that does the looking for you.
+
+(That odd `...01` is normal. Computers store decimals imprecisely, which is why serious money code uses exact decimals. We'll do that in milestone 2.)
+
+#### C2. `assert`: "this must be true"
+
+```python
+assert 2 + 2 == 4
+print("still running")  # -> still running
+```
+
+If the statement after `assert` is true, nothing happens. If it's false, Python raises an error. **That's the whole mechanism of testing:** no error means pass, and an error means fail.
+
+#### C3. Your first test file (do this one by hand)
+
+Make a file `tests/test_practice.py`:
+
+```python
+def add_tax(price):
+    return price * 1.10
+
+def test_tax_is_added():
+    assert round(add_tax(100), 2) == 110.00
+```
+
+Run it:
+
+```powershell
+uv run pytest tests/test_practice.py
+```
+
+You'll see `1 passed`. **pytest** is the tool that runs tests. It found yours because of two naming rules:
+- the file name starts with `test_`
+- the function name starts with `test_`
+
+You never call `test_tax_is_added()` yourself. pytest does.
+
+Now **break it on purpose**: change `1.10` to `1.20` and run it again. Part of what you'll see:
+
+```
+>       assert round(add_tax(100), 2) == 110.00
+E       assert 120.0 == 110.0
+1 failed
+```
+
+- The `>` line is the line that failed.
+- The `E` line shows the real values: we got 120.0 and wanted 110.0.
+
+Change it back, see it pass, and delete the file. You've now done the full cycle: pass, fail, read the failure, fix.
+
+#### C4. The three-part shape of a test
+
+Nearly every test has the same shape. Here it is for our real code:
+
+```python
+def test_tool_call_arguments_are_parsed():
+    raw = '{"po_number": "PO-1001"}'
+
+    resp = make_client(reply_with(tool_body(raw))).chat(USER_HI)
+
+    expected = ToolCall(
+        id="call_1",
+        name="get_purchase_order",
+        arguments={"po_number": "PO-1001"},
+        raw_arguments=raw,
+    )
+    assert resp.content is None
+    assert resp.tool_calls == [expected]
+```
+
+1. **Set up:** prepare what the fake server will reply.
+2. **Do:** call the one thing you're testing.
+3. **Check:** assert the result.
+
+People call this **Arrange, Act, Assert**. The test's name is a sentence saying what should be true, so if it fails, its name tells you what broke. (`make_client` and `reply_with` are explained in C7.)
+
+#### C5. The problem: our code needs a model
+
+To test `ap hello` the obvious way, you'd need Ollama running and a 13 GB model loaded. You'd wait seconds per test, and the wording of the answer could differ between models. Tests like that are so annoying that people stop running them.
+
+**The idea: use a stand-in**, like a crash-test dummy. Car makers don't need a real driver to test a seat belt. They need something driver-shaped. We need something **model-shaped**.
+
+#### C6. `FakeLLM`: a stand-in model
+
+The rest of our code only ever does one thing with a model: it calls `.chat(...)` and gets back an `LLMResponse`. So anything with a `chat` method can stand in. Here's the idea in miniature:
+
+```python
+class FakeModel:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def chat(self, message):
+        self.calls.append(message)
+        return self.replies.pop(0)
+
+fake = FakeModel(["Hello!", "Bye!"])
+print(fake.chat("hi"))     # -> Hello!
+print(fake.chat("leave"))  # -> Bye!
+print(fake.calls)          # -> ['hi', 'leave']
+```
+
+- You give it a **script** of replies. `pop(0)` removes the first one from the list and returns it, so each call gets the next reply.
+- It **remembers what it was asked** in `calls`, so a test can check what our code sent.
+
+Our real `FakeLLM` in `tests/fakes.py` is this with more arguments, plus an error if the script runs out.
+
+#### C7. Faking the server instead of the model
+
+`FakeLLM` is perfect for testing code that *uses* `llm.py`. But how do we test `llm.py` **itself**? If we replaced it with a fake, we'd be testing the fake!
+
+So we keep all of `llm.py` real and fake only the thing it talks to: the server.
+
+```
+Normal:   our llm.py -> openai library -> network -> Ollama
+In tests: our llm.py -> openai library -> a Python function we wrote
+```
+
+```python
+def make_client(handler, **overrides) -> OpenAICompatClient:
+    """A real OpenAICompatClient whose HTTP requests are answered by `handler`."""
+    http_client = httpx2.Client(transport=httpx2.MockTransport(handler))
+    return OpenAICompatClient(make_settings(**overrides), http_client=http_client)
+```
+
+- `httpx2` is the library that sends web requests.
+- `MockTransport(handler)` tells it: "don't use the network. Give each request to the function `handler`, and treat whatever it returns as the server's reply."
+
+```python
+def reply_with(body: dict, status: int = 200):
+    """Make a handler that always replies with `body`."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(status, json=body)
+
+    return handler
+```
+
+This is the closure from A9, like `make_greeter`: it builds a `handler` that remembers which reply to give. `200` is the web's code for "OK". You probably know `404`, "not found", which one test uses to pretend the model isn't installed.
+
+#### C8. Checking that an error happens
+
+Sometimes the *right* behavior is an error. `pytest.raises` means "the code inside this block must raise this error, or the test fails". We use it so often that it has its own helper:
+
+```python
+def error_from(handler, **overrides) -> str:
+    """Call chat(), require an LLMError, and return its message."""
+    with pytest.raises(LLMError) as excinfo:
+        make_client(handler, **overrides).chat(USER_HI)
+    return str(excinfo.value)
+```
+
+`excinfo.value` is the error that was caught, and `str(...)` gets its message. Here it is in use:
+
+```python
+def test_connection_error_becomes_friendly_llm_error():
+    def handler(request):
+        raise httpx2.ConnectError("connection refused", request=request)
+
+    message = error_from(handler)
+
+    assert BASE_URL in message
+    assert "Is Ollama running?" in message
+```
+
+Read it as: "if the connection fails, we must get an `LLMError`, and its message must say where we tried to connect and what to check." The fake server doesn't reply at all; it *raises* the error you get when Ollama is off.
+
+#### C9. `monkeypatch`: temporarily changing something
+
+`ap hello` gets its model by calling `get_llm()`. For a test we want `get_llm()` to return our fake, **but only during that test**. pytest has a helper for this, called `monkeypatch`:
+
+```python
+def use_fake_llm(monkeypatch, llm) -> None:
+    """Make the CLI use `llm` instead of creating a real client."""
+    monkeypatch.setattr("ap_agent.cli.get_llm", lambda *args, **kwargs: llm)
+```
+
+- It means: "inside `ap_agent.cli`, replace `get_llm` with this tiny function that returns our fake."
+- `*args, **kwargs` means "accept any arguments at all and ignore them".
+- **After the test, pytest puts the original back automatically.** Otherwise one test's change would leak into the next.
+
+**Where does `monkeypatch` come from?** A test asks for it by having a parameter with that exact name. pytest sees the name and passes the helper in. A thing pytest hands you this way is called a **fixture**. `tmp_path` is another: it gives the test an empty folder of its own.
+
+You can write your own fixtures. Ours is in `tests/conftest.py`, a file pytest always loads first. It hides your computer's own `AP_...` variables before every test, so the tests give the same result on any machine.
+
+**Why `ap_agent.cli.get_llm` and not `ap_agent.llm.get_llm`?** `cli.py` says `from ap_agent.llm import get_llm`, which gives `cli.py` its **own** label for that function. Imagine a phone number copied into your address book: changing the original listing doesn't change your copy. `hello()` looks in its own book, so that's the copy to change.
+
+#### C10. Testing a terminal command
+
+```python
+def test_hello_prints_reply_and_stats(monkeypatch):
+    fake = FakeLLM(
+        [make_response("Hi there!", model="m", input_tokens=10, output_tokens=4, latency_ms=50.0)]
+    )
+    use_fake_llm(monkeypatch, fake)
+
+    result = runner.invoke(app, ["hello"])
+
+    assert result.exit_code == 0
+    assert "Hi there!" in result.output
+```
+
+1. **Set up:** a fake model that will say "Hi there!", swapped in with `use_fake_llm`.
+2. **Do:** `runner.invoke(app, ["hello"])` acts as if you typed `ap hello`, and captures what would have been printed.
+3. **Check:** it succeeded (exit code 0) and the reply was printed.
+
+#### C11. One test, many inputs
+
+`@pytest.mark.parametrize` runs the same test once for each item in a list:
+
+```python
+@pytest.mark.parametrize(("check", "reply"), WRONG_ANSWERS)
+def test_grader_rejects_wrong_answer(check, reply):
+    assert check(reply) is False
+```
+
+The first argument names the test's parameters; the second is the list of values. `WRONG_ANSWERS` is a list of `(check, reply)` pairs, and each one becomes its own test. Adding a case means adding one line to the list.
+
+**Why test the graders?** The bake-off gave all three models a perfect score. That could mean the models are good, or that our grader says "pass" to anything. So we fed it wrong answers on purpose and made sure it rejects every one. **When a result looks perfect, test the thing that measured it.**
+
+#### C12. Commands to remember
+
+| Command | What it does |
+|---|---|
+| `uv run pytest` | run every test |
+| `uv run pytest -v` | list each test by name |
+| `uv run pytest tests/test_llm.py` | run one file |
+| `uv run pytest -k think` | run only tests with "think" in the name |
+| `uv run pytest -x` | stop at the first failure |
+
+#### C13. What each test file proves
+
+| File | Tests | What it proves |
+|---|---|---|
+| `test_package.py` | the version | the project is installed properly |
+| `test_config.py` | settings | defaults, which source wins, bad values rejected, secrets never shown |
+| `test_llm.py` | the waiter | what we send, what we understand, and that every failure becomes one clear `LLMError` |
+| `test_cli.py` | the customer | what gets printed, and friendly errors with exit code 1 |
+| `test_smoke_checks.py` | the graders | right answers pass, and wrong answers fail |
+
+### Check yourself (Parts A to C)
+
+Try each one before opening the answer.
+
+1. What does `print((None or "a") + ("b" or "c"))` print?
+2. Why does `except openai.APITimeoutError` come before `except openai.APIConnectionError`?
+3. Why do tests use `FakeLLM` instead of the real model?
+4. A test called `check_it()` never runs. Why?
+5. In your own words, what is `llm.py`'s job?
+
+<details><summary>Answers</summary>
+
+1. `ab`. `None or "a"` gives `"a"`, because None counts as empty. `"b" or "c"` gives `"b"`, because it isn't empty.
+2. A timeout is a kind of connection error, and Python uses the first `except` that fits. The other way round, the timeout message would never be used.
+3. The real one is slow and needs a GPU, and its wording can differ. Tests must be quick and give the same result every time.
+4. pytest only runs functions whose names start with `test_`.
+5. Something like: it's the only part that talks to the model. It sends our request, checks the reply, and turns replies and errors into our own simple types, so the rest of the app doesn't care which model or provider is behind it.
+
+</details>
+
+**If something is still unclear, tell me its number (like "A9" or "B2 piece 4") and I'll explain just that part a different way.**
+
+---
+
+## Entry 8 (2026-12-01): Choosing a model, and what a code review taught us
+
+### 8.1 The bake-off
+
+A **bake-off** runs several candidates through the same tasks and compares them. Ours has seven small tasks, each run three times per model:
+
+| Task | What it checks | Why our agent needs it |
+|---|---|---|
+| chat | follows an exact instruction | basics |
+| tool | calls the one available tool correctly | it must look things up |
+| pick tool | chooses the right tool out of four, copies IDs exactly | it will have about 8 tools |
+| next step | after one tool's result, calls the right next one | **this is what an agent does** |
+| no tool | answers directly when no tool is needed | it shouldn't call tools for no reason |
+| json | returns JSON in a required shape | extraction |
+| messy json | reads an untidy invoice, and doesn't invent a missing PO number | real invoices are untidy |
+
+Results on your RTX 5070 Ti:
+
+| Model | All 7 tasks | Typical time per reply | Typical tokens written |
+|---|---|---|---|
+| qwen3:14b | 21 of 21 | 3.6 s | 246 |
+| qwen3.5:9b | 21 of 21 | 1.4 s | 138 |
+| **gpt-oss:20b** | 21 of 21 | **0.5 s** | 69 |
+
+**We chose `gpt-oss:20b`**: equally correct, and the fastest.
+
+Why is the biggest model the fastest? Partly because it wrote the fewest tokens (the Qwen models "think out loud" more), and a reply takes about as long as it is long. It's also a **mixture-of-experts** model: it has many parts, and only a few work on each token.
+
+### 8.2 How much should you believe that table?
+
+Less than it looks. Knowing the limits of a measurement is a real skill:
+
+- **21 of 21 isn't 21 pieces of evidence.** With temperature 0 and a fixed seed, the three runs are nearly the same run repeated. It's closer to 7.
+- **Everyone got full marks, so it can't rank their accuracy.** An exam where everyone scores 100% doesn't tell you who's best. It only ruled out "can't do this at all".
+- So this choice is **provisional**. Milestone 7 compares the models on realistic invoices.
+
+The first version of the bake-off had a mistake too. The first call to a model also loads it into the GPU, which takes seconds, and that was being counted as the model's speed. The fix was a **warm-up call** that isn't timed. *When you measure something, ask what else is included in the number.* We also report the **median** (the middle value when sorted) instead of the average, because one slow reply can drag an average a long way.
+
+### 8.3 A schema guarantees the shape, not the truth
+
+We needed to know whether Ollama really *enforces* a required JSON shape, or whether the models were just being cooperative. So we asked each model for a poem about the sea, said "do not output JSON", **and** required the vendor/total shape. All three still returned valid JSON, so it's enforced. But look at what they filled in:
+
+```
+qwen3:14b     {"vendor": "", "total": 0}
+qwen3.5:9b    {"vendor": "poem", "total": 1}
+gpt-oss:20b   {"vendor": "ChatGPT", "total": 1}
+```
+
+Perfectly valid, and complete nonsense. **This is one of the most important lessons about LLMs:** forcing the format does not make the content true. If a field is missing from an invoice and the shape *requires* it, the model will invent something. Two defenses we'll use:
+1. Let fields be `null` when they may be missing (that's why "messy json" passes: `po_number` was allowed to be null).
+2. Check the values with ordinary code, and never trust them just because they parsed.
+
+### 8.4 The code review
+
+A **code review** is when someone who didn't write the code looks for problems before it's accepted. It works because the author knows what the code is *supposed* to do, and tends to see that instead of what it does. Our reviewer was a separate AI agent that hadn't seen our conversation. It found ten important problems, even though all the tests passed at the time. The main ones:
+
+| Problem | Why it matters | Fix |
+|---|---|---|
+| An odd reply from the server (an HTML page, an empty list) crashed the app | Servers do this, especially at hackathons | check every reply's shape, and turn failures into `LLMError` |
+| A reply cut off halfway looked like a complete one | half an invoice could be taken as the whole | record `finish_reason` (`"length"` means cut off) |
+| `{"amount": NaN}` was accepted | NaN breaks comparisons: `NaN > 10000` is False, so a limit check would let it through | reject NaN |
+| A password inside the URL was printed in the error message | leaks a secret | refuse such URLs, and never show bad values |
+| A bad setting gave a wall of traceback | the user can't act on it | one friendly line naming the setting |
+| Printing an emoji could crash on Windows | models love emoji | use UTF-8 |
+| Tests failed if your computer had certain variables set | tests must not depend on the machine | a fixture that hides them |
+| One test passed even with the file it tests deleted | **it was testing nothing** | compare against real contents |
+| `FakeLLM` remembered a *reference* to the messages, not a copy | it would show messages added later | take a snapshot |
+
+That NaN one is worth trying yourself:
+
+```python
+amount = float("nan")
+print(amount > 10000)   # -> False
+print(amount <= 10000)  # -> False
+```
+
+It's neither above nor below the limit! Any rule like "over $10,000 needs a human" would miss it.
+
+And the reference problem, which surprises everyone once:
+
+```python
+a = [1, 2]
+b = a           # NOT a copy: b is another name for the same list
+c = list(a)     # a real copy
+a.append(3)
+print(b)  # -> [1, 2, 3]
+print(c)  # -> [1, 2]
+```
+
+### 8.5 Do your tests actually work? Mutation testing
+
+The reviewer did something clever: it **broke the code on purpose**, one line at a time, and ran the tests after each break. If the tests still passed, nobody was guarding that line. This is called **mutation testing**.
+
+- Before: 17 of 49 breakages were noticed. We had 39 passing tests and they were guarding about a third of what mattered.
+- After the fixes: 59 of 59, using our own list of breakages. We have 95 tests now. (The lists aren't identical, so don't compare the two percentages too finely. And 59 of 59 doesn't mean "no bugs". It means no *known kind* of breakage slips by.)
+
+The lesson: **"all tests pass" tells you nothing until you know the tests can fail.** That's the same reason we watch a new test fail before writing the code.
+
+### 8.6 Validate at the boundary
+
+The biggest fix follows one principle: **check data at the moment it enters your program, then trust it.** Data enters from users, files, networks and models. `_Reply.model_validate_json(...)` is our gate. Everything after it can be simple, because anything malformed was already stopped. The alternative, checking for problems everywhere, is how code gets messy and still misses cases. We'll use the same idea for invoices, tool arguments and decisions.
+
+### 8.7 Known limits (written down on purpose)
+
+Professionals list what they chose *not* to fix:
+- The openai library also reads some `OPENAI_...` variables (like `OPENAI_ORG_ID`) and sends them to whichever server we use. Harmless with local Ollama. Check this before using a hosted provider.
+- With a 120-second timeout and 2 retries, a dead-slow server could keep you waiting about 6 minutes.
+- A misspelled setting (`AP_LLM_MODLE`) is silently ignored.
+
+### 8.8 Correction to Entry 6
+
+- Use Entry 7 in place of sections 6.4 to 6.10.
+- 6.1 and 6.9 mention 18 tests. There are now 95, some of the tests named there were renamed, and `qwen3:14b` is no longer the default.
+- 6.9 said a test that fails with `ERROR during collection` counts as seeing red. That's weak evidence. It only proves the file can't be imported, not that each test can fail. Better: add just enough for the file to load, then watch each test fail by itself.
+
+### 8.9 Words to know
+
+Bake-off, warm-up, median, mixture of experts, provisional, code review, NaN, reference vs copy, mutation testing, boundary validation, truncated reply, `finish_reason`.
+
+### 8.10 Check yourself
+
+1. All three models scored 21 of 21. Give two reasons not to conclude they're equally good.
+2. An invoice has no PO number, and your schema says `po_number` is a required string. What will the model probably do? What should the schema say?
+3. Your test suite is green. How would you find out whether the tests are any good?
+4. Why is it dangerous to let NaN into a check like `if amount > 10000: needs_human()`?
+
+<details><summary>Answers</summary>
+
+1. With temperature 0 and a fixed seed the three runs are nearly identical, so it's about 7 pieces of evidence. And a test that everyone passes can't separate them.
+2. Invent one, because the schema forces it to write something. The schema should allow null: `str | None`.
+3. Break the code on purpose and see whether a test fails. If not, nothing is guarding that line.
+4. `NaN > 10000` is False, so the human check is skipped.
+
+</details>

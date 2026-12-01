@@ -1,5 +1,10 @@
 """Tests for the `ap` command-line app. CliRunner runs commands in-process and captures output."""
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 from typer.testing import CliRunner
 
 from ap_agent.cli import app
@@ -7,6 +12,7 @@ from ap_agent.llm import LLMError
 from tests.fakes import FakeLLM, make_response
 
 runner = CliRunner()
+ROOT = Path(__file__).parent.parent
 
 
 def use_fake_llm(monkeypatch, llm) -> None:
@@ -62,6 +68,34 @@ def test_hello_server_down_exits_1_with_friendly_message(monkeypatch):
     result = runner.invoke(app, ["hello"])
 
     assert result.exit_code == 1
-    assert "Is Ollama running?" in result.output
+    assert "Is Ollama running?" in result.stderr  # errors go to stderr...
+    assert result.stdout == ""  # ...and not to stdout
     assert "Traceback" not in result.output
     assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_hello_bad_settings_exit_1_with_friendly_message(monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)  # a folder with no .env
+    monkeypatch.setenv("AP_LLM_TIMEOUT_S", "abc")
+
+    result = runner.invoke(app, ["hello"])
+
+    assert result.exit_code == 1
+    assert "AP_LLM_TIMEOUT_S" in result.stderr
+    assert "Traceback" not in result.output
+
+
+def test_hello_can_print_emoji_to_a_windows_pipe():
+    # A real subprocess, because the problem only exists with a real (non-UTF-8) output pipe.
+    code = (
+        "import ap_agent.cli as cli\n"
+        "from tests.fakes import FakeLLM, make_response\n"
+        "cli.get_llm = lambda: FakeLLM([make_response('hi \\U0001F600')])\n"
+        "cli.app(['hello'])\n"
+    )
+    env = os.environ | {"PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, env=env, cwd=ROOT)
+
+    assert done.returncode == 0, done.stderr
+    assert "\U0001f600".encode() in done.stdout

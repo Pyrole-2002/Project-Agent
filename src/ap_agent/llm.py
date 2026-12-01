@@ -1,43 +1,46 @@
 """The ONLY module that talks to a language model.
 
-Everything else in the app depends on the small `LLMClient` interface defined here, never on
-the `openai` package directly. That gives us two things:
-  1. Swapping providers (Ollama -> a hosted API) is a config change, not a code change.
-  2. Tests can pass in a FakeLLM instead of a real model (dependency injection).
+Everything else in the app uses the small `LLMClient` interface defined here, never the
+`openai` package directly. That gives us two things:
+  1. Swapping providers (Ollama -> a hosted API) is a settings change, not a code change.
+  2. Tests can pass in a FakeLLM instead of a real model.
 """
 
 import json
-import re
 import time
 from dataclasses import dataclass
 from typing import Protocol
 
 import httpx2
 import openai
+from pydantic import BaseModel, Field, ValidationError
 
 from ap_agent.config import Settings, get_settings
+
+# --- Our own types: the only ones the rest of the app sees ----------------------------------
 
 
 @dataclass(frozen=True)
 class ToolCall:
     """The model asking us to run one of our tools."""
 
-    id: str  # the server's id for this call; we echo it back with the tool's result
+    id: str  # the server's id for this call; we send it back along with the tool's result
     name: str  # which tool, e.g. "get_purchase_order"
-    arguments: dict | None  # parsed JSON arguments, or None if the model wrote invalid JSON
+    arguments: dict | None  # the arguments, or None if the model wrote unusable JSON
     raw_arguments: str  # exactly what the model wrote, kept for debugging and re-asking
 
 
 @dataclass(frozen=True)
 class LLMResponse:
-    """One model reply, in our own format (so the rest of the app never sees openai types)."""
+    """One reply from the model."""
 
-    content: str | None  # the text reply; None when the model only called tools
+    content: str | None  # the text of the reply; None when the model only called tools
     tool_calls: list[ToolCall]
     model: str
-    input_tokens: int  # tokens we sent (the prompt)
+    finish_reason: str | None  # "stop" = finished; "length" = cut off; "tool_calls" = wants tools
+    input_tokens: int  # tokens we sent
     output_tokens: int  # tokens the model generated
-    latency_ms: float  # wall-clock time for the call
+    latency_ms: float  # how long we waited, including any retries
 
 
 class LLMError(Exception):
@@ -56,23 +59,55 @@ class LLMClient(Protocol):
     ) -> LLMResponse: ...
 
 
-# Some "thinking" models put their reasoning before the answer as <think>...</think>.
-_THINK_BLOCK = re.compile(r"^\s*<think>.*?</think>\s*", flags=re.DOTALL)
+# --- The shape a server's reply must have ---------------------------------------------------
+# A server can send anything, so we check every reply against these classes before using it.
+
+
+class _Function(BaseModel):
+    name: str
+    arguments: str | None = None
+
+
+class _ToolCall(BaseModel):
+    id: str
+    function: _Function
+
+
+class _Message(BaseModel):
+    content: str | None = None
+    tool_calls: list[_ToolCall] | None = None
+
+
+class _Choice(BaseModel):
+    message: _Message
+    finish_reason: str | None = None
+
+
+class _Usage(BaseModel):
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+
+
+class _Reply(BaseModel):
+    choices: list[_Choice] = Field(min_length=1)
+    model: str | None = None
+    usage: _Usage | None = None
+
+
+# --- The real client ------------------------------------------------------------------------
 
 
 class OpenAICompatClient:
-    """An LLMClient for any server that speaks the OpenAI chat-completions format (Ollama does)."""
+    """An LLMClient for any server that speaks the OpenAI chat format (Ollama does)."""
 
     def __init__(self, settings: Settings, *, http_client: httpx2.Client | None = None):
         self._settings = settings
-        # The openai client handles retries with exponential backoff for network errors,
-        # timeouts, 429 (rate limited) and 5xx (server errors): max_retries controls how many.
         self._client = openai.OpenAI(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key.get_secret_value(),
             timeout=settings.llm_timeout_s,
-            max_retries=settings.llm_max_retries,
-            http_client=http_client,  # tests pass a fake transport here; None = real network
+            max_retries=settings.llm_max_retries,  # the library retries for us, with pauses
+            http_client=http_client,  # tests pass a fake here; None means the real network
         )
 
     def chat(
@@ -82,65 +117,117 @@ class OpenAICompatClient:
         tools: list[dict] | None = None,
         response_format: dict | None = None,
     ) -> LLMResponse:
-        s = self._settings
-        # Only send optional fields when given: some servers reject e.g. "tools": null.
-        optional: dict = {}
+        start = time.perf_counter()
+        raw_reply = self._send(messages, tools, response_format)
+        latency_ms = (time.perf_counter() - start) * 1000
+        return self._to_response(raw_reply, latency_ms)
+
+    def _send(self, messages, tools, response_format) -> bytes:
+        """Send the request and return the server's reply, unread. Any failure is an LLMError."""
+        model, url = self._settings.llm_model, self._settings.llm_base_url
+
+        optional = {}  # only send these when given: some servers reject "tools": null
         if tools is not None:
             optional["tools"] = tools
         if response_format is not None:
             optional["response_format"] = response_format
 
-        start = time.perf_counter()
         try:
-            completion = self._client.chat.completions.create(
-                model=s.llm_model,
+            reply = self._client.chat.completions.with_raw_response.create(
+                model=model,
                 messages=messages,
-                temperature=0,  # always pick the most likely token: repeatable, no creativity
-                seed=s.llm_seed,
+                temperature=0,  # always pick the most likely next token
+                seed=self._settings.llm_seed,
                 **optional,
             )
-        except (openai.APIConnectionError, openai.APITimeoutError) as e:
-            # (APITimeoutError is a subclass of APIConnectionError; listed for readability.)
-            raise LLMError(
-                f"Can't reach the model server at {s.llm_base_url}. Is Ollama running?"
-            ) from e
+        # The order matters: the most specific error first, the most general last.
+        except openai.APITimeoutError as e:
+            seconds = self._settings.llm_timeout_s
+            raise LLMError(f"The model server didn't answer within {seconds:g} seconds.") from e
+        except openai.APIConnectionError as e:
+            raise LLMError(f"Can't reach the model server at {url}. Is Ollama running?") from e
         except openai.NotFoundError as e:
             raise LLMError(
-                f"Model '{s.llm_model}' not found on the server. Try: ollama pull {s.llm_model}"
+                f"The server at {url} answered 'not found' for model '{model}'. "
+                f"If the model isn't downloaded, run: ollama pull {model}. "
+                f"Otherwise check the URL (it usually ends in /v1). Server said: {e.message}"
             ) from e
-        except openai.APIError as e:
+        except openai.OpenAIError as e:
             raise LLMError(f"Model server error: {e}") from e
-        latency_ms = (time.perf_counter() - start) * 1000
+        return reply.content
 
-        message = completion.choices[0].message
-        usage = completion.usage  # some servers omit usage, so it may be None
+    def _to_response(self, raw_reply: bytes, latency_ms: float) -> LLMResponse:
+        """Check the server's reply and convert it into our own LLMResponse."""
+        try:
+            reply = _Reply.model_validate_json(raw_reply)
+        except ValidationError as e:
+            start_of_reply = raw_reply[:200].decode("utf-8", errors="replace")
+            raise LLMError(
+                f"The server's reply couldn't be understood. It starts with: {start_of_reply!r}"
+            ) from e
+
+        choice = reply.choices[0]
+        usage = reply.usage or _Usage()
         return LLMResponse(
-            content=_clean_content(message.content),
-            tool_calls=[_to_tool_call(tc) for tc in (message.tool_calls or [])],
-            model=completion.model,
-            input_tokens=usage.prompt_tokens if usage else 0,
-            output_tokens=usage.completion_tokens if usage else 0,
+            content=_without_thinking(choice.message.content),
+            tool_calls=[_to_tool_call(tc) for tc in choice.message.tool_calls or []],
+            model=reply.model or self._settings.llm_model,
+            finish_reason=choice.finish_reason,
+            input_tokens=usage.prompt_tokens or 0,
+            output_tokens=usage.completion_tokens or 0,
             latency_ms=latency_ms,
         )
 
 
-def _clean_content(content: str | None) -> str | None:
+# --- Small helpers --------------------------------------------------------------------------
+
+
+def _without_thinking(content: str | None) -> str | None:
+    """Some models write their reasoning first, as <think>...</think>. Keep only the answer."""
     if content is None:
         return None
-    return _THINK_BLOCK.sub("", content)
+    if "</think>" in content:
+        answer = content.split("</think>")[-1]  # the part after the last closing tag
+        return answer.lstrip()
+    if content.lstrip().startswith("<think>"):
+        return ""  # it never finished thinking, so there is no answer
+    return content
 
 
-def _to_tool_call(tc) -> ToolCall:
+def _to_tool_call(tc: _ToolCall) -> ToolCall:
     raw = tc.function.arguments or ""
+    return ToolCall(
+        id=tc.id,
+        name=tc.function.name,
+        arguments=_parse_arguments(raw),
+        raw_arguments=raw,
+    )
+
+
+def _parse_arguments(raw: str) -> dict | None:
+    """Turn the model's JSON text into a dict, or None if it can't be used."""
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        parsed = None
-    if not isinstance(parsed, dict):  # e.g. the model wrote "[1, 2]" or "5": not usable args
-        parsed = None
-    return ToolCall(id=tc.id, name=tc.function.name, arguments=parsed, raw_arguments=raw)
+        parsed = json.loads(raw, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):  # broken JSON, a silly number, or endless nesting
+        return None
+    if isinstance(parsed, dict):
+        return parsed
+    return None  # valid JSON such as [1, 2], but not named arguments
 
 
-def get_llm(settings: Settings | None = None) -> LLMClient:
-    """The app's single way to get an LLM. Tests replace this to inject a FakeLLM."""
-    return OpenAICompatClient(settings or get_settings())
+def _reject_constant(name: str):
+    """json.loads calls this when it meets NaN or Infinity. They have no place in money code."""
+    raise ValueError(f"{name} is not allowed")
+
+
+# --- How the rest of the app gets an LLM ----------------------------------------------------
+
+
+def get_llm() -> LLMClient:
+    """The app's single way to get an LLM. Tests replace this to use a FakeLLM."""
+    try:
+        settings = get_settings()
+    except ValidationError as e:
+        problems = [f"AP_{p['loc'][0]}".upper() + f": {p['msg']}" for p in e.errors()]
+        raise LLMError("Invalid settings. " + "; ".join(problems)) from None
+    return OpenAICompatClient(settings)
