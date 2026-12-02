@@ -2,7 +2,7 @@
 
 An AI agent that processes vendor invoices the way an accounts-payable team does. It reads the invoice, checks it against purchase orders and goods receipts (a 3-way match), catches duplicates and errors, and then approves it, flags it with a clear reason, or asks a human to decide. Every step is logged in an audit trail.
 
-> **Status:** early development. Working today: settings, the model adapter, `ap hello`, and a model bake-off. Invoice processing comes next.
+> **Status:** early development. Working today: settings, the model adapter, `ap hello`, a model bake-off, typed invoice and ERP models, a mock ERP (SQLite), and 32 labelled test scenarios with invoice PDFs. The invoice checks come next.
 
 ## Why
 
@@ -31,6 +31,21 @@ uv run pytest             # run the tests (no GPU or Ollama needed)
 Ollama's default context window can be too small for long prompts. Set the environment variable `OLLAMA_CONTEXT_LENGTH=16384` and restart Ollama.
 
 To use another model or provider, copy `.env.example` to `.env` and edit it. Any OpenAI-compatible server works.
+
+### Test scenarios
+
+32 made-up invoices, each with the ERP records it needs and the outcome a correct system should reach (approve, flag with a reason, or send to a human). They cover clean invoices, price and quantity mismatches, duplicates, unknown vendors, changed bank details, missing POs, math errors, the approval limit, and partial deliveries.
+
+```bash
+uv run ap scenarios                           # list them with their expected outcomes
+uv run ap scenarios --split test              # only the held-out ones
+uv run python scripts/build_scenarios.py      # regenerate data/scenarios/*.json
+uv run python scripts/generate_invoices.py    # draw each invoice as a PDF in data/invoices/
+```
+
+The PDFs aren't committed; the second script recreates them.
+
+### Comparing models
 
 To compare models on your own machine:
 

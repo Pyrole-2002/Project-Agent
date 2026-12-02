@@ -2004,3 +2004,914 @@ Bake-off, warm-up, median, mixture of experts, provisional, code review, NaN, re
 4. `NaN > 10000` is False, so the human check is skipped.
 
 </details>
+
+## Entry 9 (2026-12-02): Milestone 2, the data: invoices, a pretend ERP, and 32 test cases
+
+Milestone 1 taught the program to talk to a model. Milestone 2 gives it something to talk *about*. The agent doesn't exist yet. First we build the world it will work in, and the exam it will sit.
+
+How this entry works (the same as Entry 7):
+- **Part A** teaches the new Python ideas, one at a time, with tiny examples.
+- **Part B** teaches databases from zero.
+- **Part C** walks through our real code using only those ideas.
+- **Part D** covers the testing ideas, and what the code review found.
+
+As before, run `uv run python` in the project folder and paste the examples in. A comment like `# -> 8` shows what that line prints. Code blocks that start with `# from <file>` are copied from our real code; open that file beside this text.
+
+---
+
+### 9.0 The big picture
+
+Imagine you've hired a new accounts payable clerk. Before you let them pay real bills, you would:
+1. give them the **filing cabinet**: who our vendors are, what we ordered, what arrived, what we already paid;
+2. teach them what an **invoice** looks like;
+3. set them an **exam**: a pile of invoices where you already know the right answer for each one.
+
+Milestone 2 builds exactly those three things, for an AI clerk.
+
+| What we built | The clerk version | Files |
+|---|---|---|
+| Domain models | "this is what an invoice, a vendor, a PO look like" | `src/ap_agent/domain.py` |
+| A mock ERP | the filing cabinet | `src/ap_agent/erp/db.py`, `seed.py` |
+| 32 scenarios | the exam, with the answer key | `data/scenarios/*.json`, `scripts/build_scenarios.py` |
+| Invoice PDFs | the exam papers, as the clerk would receive them | `scripts/generate_invoices.py` |
+
+Quick reminder of the words from Entry 2:
+- A **purchase order (PO)** is what we agreed to buy and at what price.
+- A **goods receipt** records what actually arrived at the warehouse.
+- An **invoice** is the vendor's bill.
+- The **ERP** ("enterprise resource planning") is the company's main database that holds all of this.
+- **Three-way match** means checking that the invoice agrees with the PO and the goods receipt before paying.
+
+Why build the exam *before* the agent? Because otherwise you can't tell whether a change to the agent made it better or worse. You'd just be guessing. (Entry 4.6 called this an **eval**.)
+
+---
+
+### Part A: new Python ideas
+
+#### 9.1 `Decimal`: exact money
+
+You saw this in Entry 7 (C1):
+
+```python
+print(0.1 + 0.2)  # -> 0.30000000000000004
+```
+
+A `float` (a normal Python decimal number) is stored in binary, and most decimal fractions like 0.1 can't be written exactly in binary. It's the same reason 1/3 can't be written exactly in decimal: 0.3333... goes on forever. Tiny errors like that are fine for physics but not for money. An auditor won't accept "about $0.30".
+
+`Decimal` stores numbers the way you write them on paper:
+
+```python
+from decimal import Decimal
+
+print(Decimal("0.1") + Decimal("0.2"))  # -> 0.3
+print(Decimal("0.1") + Decimal("0.2") == Decimal("0.3"))  # -> True
+```
+
+**Always build a Decimal from text** (`Decimal("0.1")`), never from a float. A float is already wrong before Decimal sees it, and Decimal faithfully keeps the wrongness:
+
+```python
+from decimal import Decimal
+
+print(Decimal(0.1))  # -> 0.1000000000000000055511151231257827021181583404541015625
+```
+
+**Rounding to cents** is called `quantize`. You give it an example of the precision you want:
+
+```python
+from decimal import ROUND_HALF_UP, Decimal
+
+CENT = Decimal("0.01")
+print(Decimal("2.665").quantize(CENT))  # -> 2.66
+print(Decimal("2.665").quantize(CENT, rounding=ROUND_HALF_UP))  # -> 2.67
+```
+
+Surprised by 2.66? By default Decimal uses "banker's rounding": an exact half goes to the nearest *even* digit (6 is even, 7 isn't). Invoices round halves *up*, so our scenario builder says `ROUND_HALF_UP`.
+
+**Same number, different text.** This one matters later:
+
+```python
+from decimal import Decimal
+
+a = Decimal("541.2")
+b = Decimal("541.20")
+print(a == b)  # -> True
+print(str(a), str(b))  # -> 541.2 541.20
+print(Decimal("5.412E+2"))  # -> 541.2
+print(Decimal("-0.00"))  # -> -0.00
+print(Decimal("-0.00") + 0)  # -> 0.00
+```
+
+As numbers they're equal. As text they're different. And yes, Decimal has a "negative zero". Adding 0 turns it into a plain zero. Keep that in mind for 9.13.
+
+#### 9.2 Dates
+
+```python
+from datetime import date, timedelta
+
+d = date(2026, 11, 30)
+print(d.isoformat())  # -> 2026-11-30
+print(d + timedelta(days=3))  # -> 2026-12-03
+print((date(2026, 12, 3) - d).days)  # -> 3
+```
+
+- `date(year, month, day)` is a calendar day.
+- `timedelta` is a length of time. Adding one to a date moves the date, and it knows how many days each month has.
+- Subtracting two dates gives a timedelta; `.days` is the number of days in it.
+
+An earlier version of our builder moved a date by changing its day number directly. That works until you cross the end of a month:
+
+```python
+from datetime import date
+
+d = date(2026, 11, 30)
+try:
+    d.replace(day=d.day + 3)
+except ValueError as e:
+    print("error:", e)  # -> error: day is out of range for month
+```
+
+The reviewer spotted this (it didn't happen to break yet, because all our dates were early in November). We now use `timedelta`.
+
+**ISO format** (`2026-11-30`, year first) has a nice property: sorting the *text* gives the same order as sorting the dates. That's why the database stores dates that way.
+
+```python
+print(sorted(["2026-11-05", "2026-10-31", "2026-11-12"]))  # -> ['2026-10-31', '2026-11-05', '2026-11-12']
+```
+
+#### 9.3 Enums: a fixed list of allowed values
+
+An invoice ends up APPROVED, FLAGGED, or NEEDS_REVIEW. Nothing else. If we used plain strings, a typo like `"APROVED"` would silently be a fourth outcome. An **enum** (short for "enumeration") is a type with a fixed set of values:
+
+```python
+from enum import StrEnum
+
+
+class Color(StrEnum):
+    RED = "RED"
+    GREEN = "GREEN"
+
+
+print(Color.RED == "RED")  # -> True
+print(Color("GREEN") is Color.GREEN)  # -> True
+print([c.value for c in Color])  # -> ['RED', 'GREEN']
+try:
+    Color("BLUE")
+except ValueError:
+    print("BLUE is not a Color")  # -> BLUE is not a Color
+```
+
+- `class Color(StrEnum)` makes a new enum. Each line inside is one allowed value.
+- **`StrEnum`** members are also real strings. So `Color.RED == "RED"` is True, and they print and save to JSON as plain text.
+- `Color("GREEN")` looks a value up from its text, and rejects anything not on the list.
+- You can loop over an enum to get every member. Our tests use that to check that every reason code has an outcome.
+
+Writing `Color.REDD` in code is an error the moment that line runs, and your editor underlines it even sooner. That's the point: typos get caught.
+
+#### 9.4 Tuples, and why "frozen" isn't enough on its own
+
+A **tuple** is like a list, written with round brackets, that can't be changed after it's made:
+
+```python
+items = ["bolts"]
+items.append("nuts")
+print(items)  # -> ['bolts', 'nuts']
+
+fixed = ("bolts",)  # the comma makes it a tuple of one item
+try:
+    fixed.append("nuts")
+except AttributeError:
+    print("a tuple can't change")  # -> a tuple can't change
+```
+
+Entry 7 (A5) showed `frozen=True`: you can't do `p.amount = 99`. But frozen only guards the object's own **labels**. If a label points at a list, the list itself can still change:
+
+```python
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Order:
+    items: list
+
+
+o = Order(items=["bolts"])
+o.items.append("nuts")  # allowed! We didn't reassign o.items; we changed the list it points to
+print(o.items)  # -> ['bolts', 'nuts']
+```
+
+Think of a locked display case with a box inside. The lock stops you swapping the box for another one, but the box itself still opens. This is called a **shallow** freeze. To freeze all the way down (a **deep** freeze), the things inside must be unchangeable too, so our models use tuples instead of lists. The reviewer caught this; our original test only checked the label.
+
+#### 9.5 Pydantic models: a class that checks its data
+
+You met Pydantic in Entry 7 (B1, `Settings`). Its main job is turning messy outside data into checked Python objects. You describe the shape with type hints (A3), and Pydantic enforces it:
+
+```python
+from pydantic import BaseModel, ValidationError
+
+
+class Item(BaseModel):
+    name: str
+    quantity: int
+
+
+i = Item(name="bolt", quantity="3")  # the text "3" is converted to the number 3
+print(i.quantity + 1)  # -> 4
+try:
+    Item(name="bolt", quantity="three")
+except ValidationError:
+    print("rejected")  # -> rejected
+```
+
+The four methods you'll see everywhere:
+
+```python
+from pydantic import BaseModel
+
+
+class Item(BaseModel):
+    name: str
+    quantity: int
+
+
+i = Item.model_validate({"name": "nut", "quantity": 2})  # dict -> checked object
+print(i)  # -> name='nut' quantity=2
+print(i.model_dump())  # -> {'name': 'nut', 'quantity': 2}
+print(i.model_dump_json())  # -> {"name":"nut","quantity":2}
+j = Item.model_validate_json('{"name": "nut", "quantity": 2}')  # JSON text -> checked object
+print(i == j)  # -> True
+```
+
+- **validate** means "take outside data, check it, build the object". Data from files, databases and models always comes in through one of these.
+- **dump** means the reverse: object to dict, or to JSON text.
+
+**Settings that apply to the whole model** go in `model_config`:
+
+```python
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+
+class Item(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", str_strip_whitespace=True)
+    name: str
+
+
+print(Item(name="  bolt ").name)  # -> bolt
+try:
+    Item(name="bolt", nmae="typo")
+except ValidationError:
+    print("unknown field rejected")  # -> unknown field rejected
+```
+
+- `str_strip_whitespace=True` trims spaces from the ends of every text field.
+- `extra="forbid"` rejects fields the model doesn't know. Without it, Pydantic would quietly *ignore* the misspelled `nmae`, and you'd never find out.
+- `frozen=True` you know (9.4).
+
+**A trap: `model_copy` skips the checks.** It's a quick way to copy a model with a change, but it trusts you:
+
+```python
+from typing import Annotated
+
+from pydantic import BaseModel, Field
+
+
+class Price(BaseModel):
+    amount: Annotated[int, Field(ge=0)]
+
+
+p = Price(amount=5)
+bad = p.model_copy(update={"amount": -1})
+print(bad.amount)  # -> -1
+```
+
+`ge=0` should have rejected -1. Our builder used `model_copy` at first, so we replaced it with a small helper that validates again (9.16).
+
+#### 9.6 Reusable field types with `Annotated`
+
+`Annotated[type, rules...]` attaches extra rules to a type. You give it a name once and reuse it everywhere:
+
+```python
+from typing import Annotated
+
+from pydantic import BaseModel, Field, ValidationError
+
+Quantity = Annotated[int, Field(gt=0)]  # a whole number, greater than 0
+
+
+class Line(BaseModel):
+    quantity: Quantity
+
+
+class Receipt(BaseModel):
+    quantity: Quantity
+
+
+try:
+    Line(quantity=0)
+except ValidationError:
+    print("0 rejected")  # -> 0 rejected
+```
+
+If the rule ever changes, it changes in one place. Python itself ignores the rules (A3 said type hints are just labels); it's Pydantic that reads them.
+
+#### 9.7 Validators: your own rules
+
+Sometimes `gt` and `min_length` aren't enough. A **validator** is a function Pydantic runs for you. There are three kinds in our code.
+
+**Before and after validators** go on one field. A *before* validator gets the raw input, before Pydantic checks the type. An *after* validator gets the value once it has passed the type check.
+
+```python
+from typing import Annotated
+
+from pydantic import AfterValidator, BaseModel, BeforeValidator
+
+
+def blank_is_none(value):
+    return None if value == "" else value
+
+
+def shout(value):
+    return value.upper()
+
+
+class Form(BaseModel):
+    nickname: Annotated[str | None, BeforeValidator(blank_is_none)] = None
+    country: Annotated[str, AfterValidator(shout)]
+
+
+f = Form(nickname="", country="in")
+print(f.nickname, f.country)  # -> None IN
+```
+
+A validator either returns a value (possibly changed) or raises `ValueError` to reject it.
+
+**Model validators** check rules that involve several fields at once. `mode="after"` means "run once the whole object is built":
+
+```python
+from pydantic import BaseModel, ValidationError, model_validator
+
+
+class Trip(BaseModel):
+    start: int
+    end: int
+
+    @model_validator(mode="after")
+    def check_order(self):
+        if self.end < self.start:
+            raise ValueError("end is before start")
+        return self
+
+
+try:
+    Trip(start=5, end=2)
+except ValidationError as e:
+    print("end is before start" in str(e))  # -> True
+```
+
+`@model_validator(...)` is a decorator (Entry 7, A10): it marks the function so Pydantic knows to run it.
+
+#### 9.8 `with`: "set up, then always clean up"
+
+Some things need cleaning up after use, even if something goes wrong in the middle. A `with` block guarantees the cleanup:
+
+```python
+with open("demo.txt", "w") as f:
+    f.write("hello")
+# here the file is closed, even if write() had failed
+
+with open("demo.txt") as f:
+    print(f.read())  # -> hello
+```
+
+The object after `with` decides what "set up" and "clean up" mean. For a file, it's open and close. For a database connection (9.12), it's "start a transaction" and "save, or undo everything if there was an error". (Delete `demo.txt` afterwards.)
+
+One more Python word, **`yield`**, because pytest fixtures use it (9.18). A function with `yield` pauses there and can be resumed later:
+
+```python
+def visit():
+    print("set up")
+    yield 42
+    print("clean up")
+
+
+steps = visit()
+value = next(steps)  # runs up to the yield  # -> set up
+print(value)  # -> 42
+next(steps, None)  # runs the rest  # -> clean up
+```
+
+---
+
+### Part B: databases from zero
+
+#### 9.9 What a database is
+
+A database is like a workbook of spreadsheets, but strict:
+- each sheet is a **table** (vendors, purchase orders, ...);
+- each row is one **record** (one vendor);
+- each column has a name and a type, and every row must fit.
+
+A database also guarantees things a spreadsheet doesn't: no two vendors share an ID, a delivery can't mention a PO that doesn't exist, and a half-finished change never gets saved.
+
+We use **SQLite**, which is built into Python (`import sqlite3`). The whole database is one file, or lives only in memory. Real ERPs use bigger databases (PostgreSQL, Oracle), but they speak the same language: **SQL**.
+
+#### 9.10 SQL in five commands
+
+SQL ("structured query language") is how you talk to a database. You write a sentence; the database does it.
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")  # a temporary database in RAM
+conn.execute("CREATE TABLE vendors (vendor_id TEXT PRIMARY KEY, name TEXT NOT NULL)")
+conn.execute("INSERT INTO vendors (vendor_id, name) VALUES ('V-102', 'Tidewater')")
+conn.execute("INSERT INTO vendors (vendor_id, name) VALUES ('V-101', 'Ironleaf')")
+
+print(conn.execute("SELECT name FROM vendors WHERE vendor_id = 'V-102'").fetchall())  # -> [('Tidewater',)]
+print(conn.execute("SELECT vendor_id FROM vendors ORDER BY vendor_id").fetchall())  # -> [('V-101',), ('V-102',)]
+```
+
+| SQL | Means |
+|---|---|
+| `CREATE TABLE vendors (...)` | make a new table with these columns |
+| `INSERT INTO vendors (...) VALUES (...)` | add a row |
+| `SELECT name FROM vendors` | read the `name` column of every row |
+| `WHERE vendor_id = 'V-102'` | ...but only rows where this is true |
+| `ORDER BY vendor_id` | ...sorted by this column |
+
+Without `ORDER BY`, a database may return rows in any order it likes. If you care about the order, say so. (Our functions do: receipts come back oldest first.)
+
+`connect()` gives you a **connection**: your open line to the database. `execute()` sends one SQL sentence. `fetchall()` collects the answer as a list of rows, each a tuple.
+
+#### 9.11 Keys: no duplicates, no orphans
+
+A **primary key** is the column (or columns) that identifies a row. No two rows may share it:
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")
+conn.execute("CREATE TABLE vendors (vendor_id TEXT PRIMARY KEY, name TEXT NOT NULL)")
+conn.execute("INSERT INTO vendors VALUES ('V-101', 'Ironleaf')")
+try:
+    conn.execute("INSERT INTO vendors VALUES ('V-101', 'Someone else')")
+except sqlite3.IntegrityError as e:
+    print(e)  # -> UNIQUE constraint failed: vendors.vendor_id
+```
+
+A **foreign key** says "this value must exist in that other table". A PO line must belong to a real PO. That stops **orphans**: records that point at nothing.
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")
+conn.execute("PRAGMA foreign_keys = ON")  # SQLite only checks foreign keys when asked to
+conn.execute("CREATE TABLE pos (po_number TEXT PRIMARY KEY)")
+conn.execute("CREATE TABLE po_lines (po_number TEXT REFERENCES pos (po_number), line_no INTEGER)")
+try:
+    conn.execute("INSERT INTO po_lines VALUES ('PO-9999', 1)")
+except sqlite3.IntegrityError as e:
+    print(e)  # -> FOREIGN KEY constraint failed
+```
+
+A key can be made of two columns. A PO line is identified by its PO *and* its line number (`PO-1001` line 1 and `PO-1002` line 1 are different rows), so our `po_lines` table says `PRIMARY KEY (po_number, line_no)`.
+
+**Why split a PO into two tables?** One PO has many lines, and a spreadsheet cell can't hold a list. So `purchase_orders` holds one row per PO (number, vendor, date), and `po_lines` holds one row per line, each pointing back at its PO. Receipts and paid invoices are split the same way.
+
+#### 9.12 `?` placeholders, and SQL injection
+
+Our functions search for whatever PO number they're given, and that number will eventually come from a model reading a PDF. Never paste outside text into SQL:
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")
+conn.execute("CREATE TABLE vendors (vendor_id TEXT PRIMARY KEY, name TEXT)")
+conn.execute("INSERT INTO vendors VALUES ('V-101', 'Ironleaf'), ('V-102', 'Tidewater')")
+
+sneaky = "x' OR '1'='1"
+pasted = f"SELECT name FROM vendors WHERE vendor_id = '{sneaky}'"
+print(conn.execute(pasted).fetchall())  # -> [('Ironleaf',), ('Tidewater',)]
+print(conn.execute("SELECT name FROM vendors WHERE vendor_id = ?", (sneaky,)).fetchall())  # -> []
+```
+
+In the first query the quote mark inside `sneaky` *ended the text early*, and the rest became SQL: `... WHERE vendor_id = 'x' OR '1'='1'`, which is true for every row. That's **SQL injection**, one of the most common security holes there is. A worse string could delete a table.
+
+In the second query, `?` is a **placeholder**. The value is sent separately, and the database treats it as plain data, never as SQL. Every query in our code uses `?`. (`seed.py` uses named placeholders like `:vendor_id`, which work the same way but take their values from a dict.)
+
+`(sneaky,)` is a tuple of one item (9.4), because `execute` wants a sequence of values, one per `?`.
+
+#### 9.13 Transactions: all or nothing
+
+Loading a scenario inserts dozens of rows. If row 30 is bad, we don't want rows 1 to 29 left behind: a half-loaded ERP would give confusing results. A **transaction** groups changes so they're all saved together (**commit**) or all undone (**rollback**). In Python, `with conn:` (9.8) does that:
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")
+conn.execute("CREATE TABLE vendors (vendor_id TEXT PRIMARY KEY)")
+try:
+    with conn:
+        conn.execute("INSERT INTO vendors VALUES ('V-101')")
+        conn.execute("INSERT INTO vendors VALUES ('V-101')")  # duplicate: fails
+except sqlite3.IntegrityError:
+    pass
+print(conn.execute("SELECT count(*) FROM vendors").fetchone())  # -> (0,)
+```
+
+The first insert worked, but it was undone because the second one failed. Zero rows, not one.
+
+**Why money is stored as TEXT.** SQLite has no Decimal type. Its `REAL` type is a float (9.1), with about 16 significant digits:
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")
+conn.execute("CREATE TABLE t (as_real REAL, as_text TEXT)")
+conn.execute("INSERT INTO t VALUES (?, ?)", (12345678901234567.89, "12345678901234567.89"))
+print(conn.execute("SELECT as_real, as_text FROM t").fetchone())  # -> (1.2345678901234568e+16, '12345678901234567.89')
+```
+
+So we store `"12345678901234567.89"` as text and turn it back into a `Decimal` when reading. But text has its own trap. Remember 9.1: equal numbers can be different text, and SQL compares text letter by letter:
+
+```python
+import sqlite3
+
+conn = sqlite3.connect(":memory:")
+print(conn.execute("SELECT '100.00' = '100.00', '100' = '100.00'").fetchone())  # -> (1, 0)
+```
+
+(1 means true, 0 means false.) A duplicate check that asks `WHERE total = ?` would miss a $100 invoice stored as `"100"`. The fix: every amount gets exactly **one spelling** before it's stored, always two decimals. That's the `_to_cents` validator in 9.14. The reviewer found this gap.
+
+---
+
+### Part C: our code
+
+#### 9.14 `domain.py`: the shapes of our data
+
+**What it's for.** It describes every kind of record the agent will handle: invoices and their lines, plus what the ERP holds (vendors, POs, receipts, paid invoices). Each is a Pydantic model (9.5). Anything that enters the program, whether from JSON files, the database, or a model reading a PDF, gets checked against these shapes first. That's Entry 8.6's "validate at the boundary".
+
+**Shape, not truth.** These models check that a total *is* an amount with two decimals. They don't check that the total is *right*. A wrong invoice must still load, because spotting what's wrong with it is the agent's job (milestone 3).
+
+**The reusable field types (9.6):**
+
+```python
+# from src/ap_agent/domain.py
+Text = Annotated[str, Field(min_length=1)]  # required text: blank isn't allowed
+OptionalText = Annotated[Text | None, BeforeValidator(_blank_is_missing)]
+Money = Annotated[Decimal, Field(ge=0, decimal_places=2), AfterValidator(_to_cents)]
+Price = Annotated[Decimal, Field(ge=0, decimal_places=4)]  # a unit price; may be finer than cents
+Quantity = Annotated[Decimal, Field(gt=0)]  # how many; never zero or negative
+LineNo = Annotated[int, Field(ge=1)]  # PO line numbers start at 1
+```
+
+- `Text`: a string with at least one character. With whitespace stripping (below), `"   "` becomes `""` and is rejected.
+- `OptionalText`: text, or `None` for "not given". The before validator turns `""` into `None` first. Why? When a model reads an invoice with no PO, it might write `""` instead of `null`. Without this, the agent would look for a PO whose number is the empty string.
+- `Money`: never negative, at most 2 decimals (`decimal_places=2` rejects `541.255`), and then given its one spelling:
+
+```python
+# from src/ap_agent/domain.py
+def _to_cents(amount: Decimal) -> Decimal:
+    return amount.quantize(CENT) + 0  # "+ 0" turns -0.00 into 0.00
+```
+
+  `quantize(CENT)` (9.1) writes it with exactly two decimals; it never actually rounds here, because `decimal_places=2` already rejected anything finer.
+- `Price`: unit prices can be finer than a cent (conduit at $3.125 per foot), so up to 4 decimals.
+- `Quantity`: greater than zero. A Decimal, not an int, because you can buy 2.5 kg of something.
+
+**The base class** every model shares (inheritance, Entry 7 A6):
+
+```python
+# from src/ap_agent/domain.py
+class Record(BaseModel):
+    model_config = ConfigDict(
+        frozen=True,
+        extra="forbid",  # an unknown field is a mistake (often a typo), not something to ignore
+        str_strip_whitespace=True,  # "  IL-1001 " becomes "IL-1001"
+    )
+```
+
+Every other model says `class Invoice(Record)`, so it gets these three settings (9.5) without repeating them.
+
+**Outcomes and reasons (9.3).** `Outcome` has the three final answers. `ReasonCode` has 12 reasons an invoice wasn't simply approved. Each reason leads to one outcome:
+
+```python
+# from src/ap_agent/domain.py
+REASON_OUTCOME: dict[ReasonCode, Outcome] = {
+    ReasonCode.PRICE_MISMATCH: Outcome.FLAGGED,
+    ReasonCode.UNKNOWN_VENDOR: Outcome.NEEDS_REVIEW,
+```
+
+(Only two of the twelve lines are shown.) The rule of thumb: **FLAGGED** means a specific problem was proven (the price is wrong, it's a duplicate). **NEEDS_REVIEW** means nothing is proven wrong, but a human must decide (a new vendor, a changed bank account, a big amount).
+
+When there are several reasons, the most serious wins:
+
+```python
+# from src/ap_agent/domain.py
+def outcome_for(reasons: Iterable[ReasonCode]) -> Outcome:
+    outcomes = {REASON_OUTCOME[reason] for reason in reasons}
+    if Outcome.FLAGGED in outcomes:
+        return Outcome.FLAGGED
+    if Outcome.NEEDS_REVIEW in outcomes:
+        return Outcome.NEEDS_REVIEW
+    return Outcome.APPROVED
+```
+
+- `{... for reason in reasons}` is a **set comprehension**: like the list comprehension in Entry 7 (A12), but with curly brackets it builds a set, which drops repeats.
+- `Iterable[ReasonCode]` in the type hint means "anything you can loop over that gives reason codes": a list, a tuple, a set.
+- No reasons at all means APPROVED.
+
+**The invoice:**
+
+```python
+# from src/ap_agent/domain.py
+class Invoice(Record):
+    vendor_name: Text
+    vendor_tax_id: OptionalText = None
+    invoice_number: Text
+    invoice_date: date
+    po_number: OptionalText = None  # some invoices have no purchase order
+    currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$")  # e.g. USD, EUR
+    lines: tuple[LineItem, ...] = Field(min_length=1)
+    subtotal: Money
+    tax: Money
+    total: Money
+    bank_account: OptionalText = None  # where the vendor asks to be paid
+```
+
+- `= None` gives a default, so those fields may be left out.
+- `pattern=r"^[A-Z]{3}$"` is a **regular expression**, a tiny language for describing text. This one means: start (`^`), exactly three (`{3}`) capital letters (`[A-Z]`), end (`$`). So `USD` passes, while `usd` and `US` fail.
+- `tuple[LineItem, ...]` means "a tuple of any number of LineItems" (the `...` is real Python here, meaning "any length"). Pydantic accepts a list in the input and stores a tuple (9.4).
+- `invoice_date: date` accepts `"2026-11-10"` and rejects `"10/11/2026"` (is that 10 November or October 11?).
+
+**The ERP records** follow the same pattern: `Vendor`, `PurchaseOrder` with `POLine`s, `GoodsReceipt` with `ReceiptLine`s, and `PaidInvoice` with `PaidLine`s. A few of them carry a model validator (9.7) for rules that involve the lines together:
+
+```python
+# from src/ap_agent/domain.py
+    @model_validator(mode="after")
+    def check_lines(self) -> "PaidInvoice":
+        if self.lines and self.po_number is None:
+            raise ValueError("lines need a po_number: they say how much of a PO line was billed")
+        _check_no_repeats(line.po_line_no for line in self.lines)
+        return self
+```
+
+A paid invoice's lines say "we paid for 30 of PO line 1". That means nothing without knowing which PO, hence the first rule. The second rule stops the same line appearing twice: "line 1: 30" and "line 1: 5" on one invoice is almost certainly a data mistake. `"PaidInvoice"` in quotes is how a method names its own class as a type hint.
+
+Finally, `ErpState` bundles everything in the ERP at one moment, as four tuples. A scenario carries one.
+
+#### 9.15 `erp/db.py` and `erp/seed.py`: the filing cabinet
+
+**What it's for.** In a real company the agent would look things up in the ERP. We can't use a real one, so we build a small pretend one (a **mock**) with the same kind of tables. Each test scenario loads its own fresh copy.
+
+**`SCHEMA`** is one big text of `CREATE TABLE` sentences (9.10). Seven tables: `vendors`, `purchase_orders` + `po_lines`, `goods_receipts` + `receipt_lines`, `paid_invoices` + `paid_invoice_lines`. The pairs are split as described in 9.11.
+
+**`connect()`** opens the database and gets it ready:
+
+```python
+# from src/ap_agent/erp/db.py
+def connect(path: str | Path = ":memory:") -> sqlite3.Connection:
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row  # rows can be read by column name: row["name"]
+    conn.execute("PRAGMA foreign_keys = ON")  # SQLite only checks REFERENCES when asked to
+    conn.executescript(SCHEMA)
+    return conn
+```
+
+- `row_factory = sqlite3.Row` makes rows behave like dicts, so `dict(row)` gives `{"vendor_id": "V-101", ...}`. Then `Vendor.model_validate(dict(row))` turns it into a checked `Vendor`.
+- `executescript` runs several SQL sentences at once.
+- `CREATE TABLE IF NOT EXISTS` (in `SCHEMA`) means opening an existing database file doesn't wipe it.
+
+**Reading.** Each function asks one question and returns domain models:
+
+```python
+# from src/ap_agent/erp/db.py
+def get_purchase_order(conn: sqlite3.Connection, po_number: str) -> PurchaseOrder | None:
+    header = conn.execute(
+        "SELECT * FROM purchase_orders WHERE po_number = ?", (po_number,)
+    ).fetchone()
+    if header is None:
+        return None
+    lines = conn.execute(
+        "SELECT line_no, description, quantity, unit_price FROM po_lines "
+        "WHERE po_number = ? ORDER BY line_no",
+        (po_number,),
+    ).fetchall()
+    return PurchaseOrder.model_validate(dict(header) | {"lines": [dict(r) for r in lines]})
+```
+
+1. Fetch the PO's own row (`SELECT *` means every column; `fetchone()` gives one row or `None`).
+2. Not found? Return `None`. "No such PO" is a normal answer, not an error, because invoices quoting wrong PO numbers are one of our test cases.
+3. Fetch its lines, in line order.
+4. `dict(header) | {"lines": [...]}` merges two dicts (`|` on dicts means "combine; the right side wins on clashes"). The result has the shape `PurchaseOrder` expects, and `model_validate` checks it on the way out. The text `"12.50"` from the database becomes `Decimal("12.50")`.
+
+Two strings written side by side, like `"... FROM po_lines " "WHERE ..."`, are joined into one by Python. That's just a way to split a long line.
+
+**Writing: `seed()`.** It loads a whole `ErpState` in one transaction (9.13):
+
+```python
+# from src/ap_agent/erp/seed.py
+    data = erp.model_dump(mode="json")
+
+    with conn:  # commits at the end, or rolls back if anything inside raises an error
+```
+
+`model_dump(mode="json")` turns the models into plain dicts where Decimals and dates are already text (`"12.50"`, `"2026-11-05"`). That's exactly the form the database stores. Then there's one `INSERT` per table, using named placeholders (9.12). `executemany` runs the same `INSERT` once for each item in a list.
+
+The order matters: vendors first, then POs, then receipts. A receipt's foreign key points at a PO, so the PO must already be there.
+
+#### 9.16 Scenarios: the exam and its answer key
+
+**What a scenario is.** One test case, saved as one JSON file. It holds:
+- `erp`: the ERP's contents for this case;
+- `invoice`: what's on the invoice (what a perfect reader would extract from the PDF);
+- `expected`: the right answer, an outcome plus reasons;
+- `split`: `dev` or `test` (9.20);
+- `layout`: which of the three PDF designs to draw it in.
+
+In `src/ap_agent/scenarios.py`, `Scenario` and `Expected` are Pydantic models. `Expected` has a model validator that refuses a label that contradicts itself:
+
+```python
+# from src/ap_agent/scenarios.py
+        if self.outcome != outcome_for(self.reasons):
+            raise ValueError(f"reasons {self.reasons} lead to {outcome_for(self.reasons)}")
+```
+
+So "APPROVED, because of PRICE_MISMATCH" can't even be loaded.
+
+**Why generate them with code?** Writing 32 JSON files by hand means 32 chances to add up a total wrong. `scripts/build_scenarios.py` builds every scenario from a few helpers:
+- the **base world**: five made-up vendors, three older POs that were delivered and paid in October, plus a few paid invoices. These are **distractors**: the agent must find the right records among them.
+- `make_invoice(...)` computes line totals, subtotal, tax and total itself, so the arithmetic is always right. A broken case is made by changing one field afterwards. That way exactly one thing is wrong, on purpose.
+- `changed(model, **updates)` copies a model with some fields changed and validates it again. It replaced `model_copy`, which skips validation (9.5).
+- One function per category (`clean_cases`, `price_cases`, ...) tells each story.
+
+The 32 cases: 8 clean, 3 price (one is inside the 1% tolerance, so approved), 3 quantity, 4 duplicate, 2 unknown vendor, 2 changed bank account, 3 missing or wrong PO, 2 math errors, 3 approval limit, 2 partial delivery. That gives 12 APPROVED, 13 FLAGGED and 7 NEEDS_REVIEW. Run `uv run ap scenarios` to see them all.
+
+**Edge cases on purpose.** Some cases sit right on a boundary, because that's where code goes wrong:
+- price-01: 0.48% over the PO price, inside the 1% tolerance, so APPROVED;
+- limit-02: exactly $10,000.00, and the rule is "*above* $10,000", so APPROVED;
+- limit-03: subtotal $9,434.00 is under the limit, but $10,000.04 with tax is over it;
+- duplicate-02: the same invoice number written `IL 0471` instead of `IL-0471`.
+
+#### 9.17 The PDFs, and `ap scenarios`
+
+`scripts/generate_invoices.py` draws each scenario's invoice as a PDF using **reportlab**, a library for drawing PDFs. You get a **canvas** (a blank page) and draw text at x, y positions, measured in **points** (1/72 of an inch) from the bottom-left corner. A US letter page is 612 × 792 points.
+
+There are three layouts (`classic`, `modern`, `compact`) with different labels ("Invoice No." / "Invoice #" / "INV"), date formats, and column orders. If every invoice looked the same, an extractor could learn the one layout and fail on the first real invoice.
+
+Two details worth knowing:
+- `Canvas(..., invariant=1)` leaves the creation time out of the file, so the same scenario always gives exactly the same bytes. Tests can then compare files, and you don't get a "changed" PDF every time you rebuild.
+- The PDFs are **git-ignored**: they're made from the JSON, so anyone can rebuild them with one command. Only the source of truth (the JSON) is committed.
+
+`ap scenarios` is a new command. It lists every scenario with its split, expected outcome and reasons. `--split test` shows only the held-out ones. `Split` is a `StrEnum` (9.3), so Typer rejects a misspelled value like `--split tset` for us.
+
+---
+
+### Part D: testing the data
+
+#### 9.18 Fixtures with `yield`, and `tmp_path`
+
+Many ERP tests need the same thing: a fresh database loaded with known records. A **fixture** (Entry 7, C9) makes it:
+
+```python
+# from tests/test_erp.py
+@pytest.fixture
+def erp():
+    """A fresh in-memory ERP, seeded with STATE, for each test that asks for it."""
+    conn = connect()
+    seed(conn, STATE)
+    yield conn  # the test runs here
+    conn.close()  # then this cleans up
+```
+
+- `@pytest.fixture` marks the function as a fixture (it's a decorator).
+- A test asks for it by name: `def test_receipts_come_back_in_date_order(erp):`.
+- pytest runs the fixture up to `yield` (9.8), hands the connection to the test, runs the test, then resumes after `yield` to clean up. The cleanup runs even if the test failed.
+- Every test gets its **own** fresh database, so one test can't spoil another.
+
+`tmp_path` is a fixture pytest already has. It gives each test a new empty folder, and pytest deletes old ones for you. Our tests use it for the "a file database keeps its data" test and for writing PDFs, so nothing lands in the real project folder.
+
+#### 9.19 Testing data, not just code
+
+Scenarios are test data: **if a label is wrong, every score built on it is wrong.** An agent that answers correctly gets marked down, and you'd "fix" the agent toward the wrong answer. So `tests/test_scenarios.py` checks the data itself:
+- the counts, and that ids are unique;
+- that arithmetic is correct everywhere except where `MATH_ERROR` is expected;
+- that every scenario loads into a fresh ERP;
+- a **label audit**: a second, independent, simple-minded implementation of each rule, run on every scenario, which must agree with the label.
+
+Here's part of the duplicate audit:
+
+```python
+# from tests/test_scenarios.py
+    duplicate = any(same_number(p.invoice_number, inv.invoice_number) for p in paid)
+    possible = any(
+        not same_number(p.invoice_number, inv.invoice_number)
+        and p.total == inv.total
+        and abs((p.invoice_date - inv.invoice_date).days) <= 7
+        for p in paid
+    )
+
+    assert duplicate == (ReasonCode.DUPLICATE in s.expected.reasons)
+    assert possible == (ReasonCode.POSSIBLE_DUPLICATE in s.expected.reasons)
+```
+
+- `any(... for p in paid)` is True if the condition holds for at least one paid invoice.
+- Read the last two lines as: "there **is** a duplicate in the data exactly when the label **says** DUPLICATE". `==` between two True/False values checks they agree. That catches both directions: a missing label and a label with nothing behind it.
+
+This audit is deliberately **dumb**: brute force, no cleverness. It's not the agent's code; it only has to be obviously right. When milestone 3 writes the real checks, both will have to agree on all 32 cases.
+
+**The audit's first catch.** When I ran it against the old data, it failed on qty-03. That case was meant to test one thing: billing more pallets than were delivered. But it billed 30 pallets ($435.00) six days after a paid invoice for... $435.00. Same vendor, same amount, within 7 days, different number: that is *also* a possible duplicate, and the label didn't say so. The reviewer had spotted it by reading; the audit proved it. The case now bills 25 pallets ($362.50) so it tests one thing again.
+
+#### 9.20 The dev/test split
+
+Think of exam preparation. If you practise on the actual exam questions, your score says nothing about what you've learned. So:
+- **dev** cases (21) are the practice questions. We look at them while improving the agent's prompts.
+- **test** cases (11) are the real exam. We only *score* them, never study them.
+
+If the agent does well on dev but badly on test, we've **overfitted**: tuned the agent to those particular cases instead of making it good in general.
+
+The split is an explicit list (`TEST_IDS` in the builder), and a test checks that **every reason and every outcome appears in both halves**. Otherwise the exam could include a kind of question you never practised, or you'd practise something the exam never checks. (The first version simply held out the last case of each category. The reviewer showed that left the test half without any DUPLICATE or OVER_APPROVAL_LIMIT case.)
+
+#### 9.21 The stale-file check
+
+The JSON files are generated from `build_scenarios.py`. What if someone edits the script and forgets to rerun it? The files would quietly disagree with the code. This test catches that:
+
+```python
+# from tests/test_scenarios.py
+def test_committed_files_match_the_builder():
+    built = {s.id: s for s in build_all()}
+
+    assert {s.id: s for s in SCENARIOS} == built
+    assert sorted(p.stem for p in SCENARIO_DIR.glob("*.json")) == sorted(built)
+```
+
+It builds everything in memory and compares it with what's in the files. The second assert also catches a leftover file from a deleted scenario. (`p.stem` is a file name without its extension: `clean-01.json` → `clean-01`.) Files like these, which a test compares against, are often called **golden files**.
+
+#### 9.22 Reading the PDF back
+
+How do you test a PDF? You can't easily check how it looks, but you can check that its **text can be read back**, which is what the agent will need. The tests render a PDF, read it with **pypdf** (the same library the agent will use in milestone 4), and check that the vendor, invoice number, PO, every line, the subtotal, tax, and total are all there.
+
+This found a real problem. In the classic layout, "INVOICE" (top right) and the vendor name (top left) were drawn at the same height. pypdf read them as one line and glued them together: `INVOICEIronleaf Industrial Supply Co.` An extractor might then think the vendor is called "INVOICEIronleaf". A test now checks the vendor name comes out on a line of its own. It still failed after moving "INVOICE" up 12 points, so I measured: pypdf needs about a 20-point gap for 22-point text. It's now 24 points.
+
+#### 9.23 The review, and mutation testing (again)
+
+As in milestone 1, a fresh reviewer (a subagent that hadn't seen the work) read everything. Besides qty-03 (9.19), it found:
+- equal amounts could be stored as different text (9.13);
+- negative totals were accepted;
+- `frozen` was shallow (9.4);
+- the test split lacked some reasons (9.20);
+- `""` wasn't treated as "missing";
+- a few smaller things: the month-end date bug (9.2), a trailing full stop after the bank account on one layout, and a quantity that could print as `1E+2`.
+
+Each fix started with a test that failed on the old code (21 new failing checks, all failing for the reason they should), then the fix.
+
+**Mutation testing** (Entry 8.5) again broke the code on purpose, one line at a time. This time there was a twist. Before, breaking the *builder* was always "caught", but only because the JSON files no longer matched it (9.21). That proves nothing about the label audits. So for each builder mutation the check now **rebuilds the data first**. Only the audits can catch it then. For example: change "30 days" to "8 days" in a possible-duplicate case and see whether anything notices.
+
+The first run caught 54 of 59. Each miss taught something:
+- **A test passing for the wrong reason.** The "negative price is rejected" test used a line with price -1 *and* line total -1. Once money couldn't be negative, the line total got rejected first, so the price rule could be deleted and the test still passed. Now the line total is a valid 1, so only the price can be the reason.
+- **A test that can't see the difference.** The PDF test checked the subtotal was printed, but its example invoices had no tax, so subtotal and total were the same number. Swapping them on the page went unnoticed. The new test uses invoices that have tax.
+- **Values too easy.** Storing PO prices as REAL (float) wasn't caught, because 12.50 and 1310.25 survive a trip through a float. A test with 17 significant digits doesn't.
+- **A rule no data touches.** Changing the builder's half-up rounding (9.1) changed nothing, because no scenario hits an exact half cent. A direct test of the rounding helper now covers it.
+- **A broken mutation.** One "break" edited a comment instead of the code, because the same text appeared in the comment first. That was my script's fault, not the tests'.
+
+After fixing those: **59 of 59 caught**, 333 tests in total. The lesson from Entry 8 again, in a new form: **a passing test is only evidence if it could have failed for the reason you think.**
+
+#### 9.24 Known limits (on purpose)
+
+- **Credit notes** (negative invoices) aren't supported: money can't be negative.
+- **PO numbers** must match exactly. `po-3901` wouldn't find `PO-3901`. Milestone 3 should tidy them (capitals, spaces) before searching.
+- **Dates**: Pydantic accepts the number `0` as a date (1 January 1970). The agent will hand over dates as text, so this is noted rather than fixed.
+- **Everything is USD.** The field exists, but no case uses another currency.
+
+#### 9.25 Words to know
+
+Decimal, float, quantize, banker's rounding, ISO date, timedelta, enum, StrEnum, tuple, shallow vs deep freeze, Pydantic model, validate / dump, `model_config`, `Annotated`, before / after / model validator, context manager (`with`), `yield`, database, table, row, column, SQL, `SELECT` / `INSERT` / `WHERE` / `ORDER BY`, primary key, foreign key, orphan, placeholder, SQL injection, transaction, commit, rollback, mock, schema, scenario, label, label audit, distractor, edge case, dev/test split, overfitting, golden file, stale file, fixture, `tmp_path`, regular expression.
+
+#### 9.26 Check yourself
+
+Try each one before opening the answer.
+
+1. What does `print(Decimal("1.10") == Decimal("1.1"), str(Decimal("1.10")) == str(Decimal("1.1")))` print, and why does the second part matter for our database?
+2. A model is `frozen=True` and has a field `tags: list[str]`. Can `record.tags.append("x")` succeed? What did we do about it?
+3. Why does `get_purchase_order` return `None` instead of raising an error when the PO doesn't exist?
+4. A colleague writes `conn.execute(f"SELECT * FROM vendors WHERE name = '{name}'")`. What's wrong, and what's the fix?
+5. `seed()` inserts 40 rows and row 37 breaks a foreign key. How many rows are in the database afterwards, and which line of code makes that so?
+6. Why are 11 scenarios marked `test`, and why must every reason appear in both halves?
+7. The scenario builder changed, but nobody reran it. Which test fails?
+8. Before milestone 2, a test only checked `inv.total = ...` was rejected. Why wasn't that enough?
+
+<details><summary>Answers</summary>
+
+1. `True False`. As numbers they're equal; as text they're not. The database stores money as text and compares text, so without one fixed spelling a search for `"1.10"` would miss `"1.1"`. `_to_cents` gives every amount exactly two decimals.
+2. Yes: frozen only blocks `record.tags = ...`, not changes inside the list. We use tuples, which can't be changed at all.
+3. Because "no such PO" is a normal, expected answer (invoices quoting wrong PO numbers are a test case), not a program failure. The caller checks for `None` and reports PO_NOT_FOUND.
+4. Pasting text into SQL allows SQL injection: a name containing a quote mark can rewrite the query. Use a placeholder: `conn.execute("SELECT * FROM vendors WHERE name = ?", (name,))`.
+5. Zero. `with conn:` wraps all the inserts in one transaction, which is rolled back when any of them fails.
+6. They're the held-out exam: only scored, never used for tuning, so the score is honest. A reason missing from either half means either it's never tested on unseen cases, or never practised.
+7. `test_committed_files_match_the_builder`: the files no longer equal what `build_all()` produces.
+8. It only proved the model's own labels can't be reassigned. The lines list could still be changed with `append` (a shallow freeze). Now there's a test for that too.
+
+</details>
+
+**If something is still unclear, tell me its number (like "9.7" or "9.13") and I'll explain just that part a different way.**
+
+---

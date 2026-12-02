@@ -1,0 +1,222 @@
+{
+  "id": "qty-01",
+  "category": "qty",
+  "split": "dev",
+  "layout": "compact",
+  "description": "Billed for 100 units; the receipt shows 98 arrived.",
+  "vendor_address": "5 Harbor Street, Norfolk, VA 23510",
+  "erp": {
+    "vendors": [
+      {
+        "vendor_id": "V-101",
+        "name": "Ironleaf Industrial Supply Co.",
+        "tax_id": "41-7730215",
+        "bank_account": "US-0021-4471-0093",
+        "address": "88 Foundry Road, Toledo, OH 43604"
+      },
+      {
+        "vendor_id": "V-102",
+        "name": "Tidewater Office Supplies LLC",
+        "tax_id": "52-1184420",
+        "bank_account": "US-0300-9912-0417",
+        "address": "5 Harbor Street, Norfolk, VA 23510"
+      },
+      {
+        "vendor_id": "V-103",
+        "name": "Lumen Electrical Supply Inc.",
+        "tax_id": "36-5520918",
+        "bank_account": "US-1180-2254-7710",
+        "address": "1200 W Fulton Market, Chicago, IL 60607"
+      },
+      {
+        "vendor_id": "V-104",
+        "name": "Cedar Ridge Packaging Co.",
+        "tax_id": null,
+        "bank_account": "US-0457-3381-2209",
+        "address": "410 NW Industrial St, Portland, OR 97209"
+      },
+      {
+        "vendor_id": "V-105",
+        "name": "Brightwater Facility Services LLC",
+        "tax_id": "27-9046613",
+        "bank_account": "US-2290-1175-6634",
+        "address": "77 Commerce Park Dr, Columbus, OH 43215"
+      }
+    ],
+    "purchase_orders": [
+      {
+        "po_number": "PO-1001",
+        "vendor_id": "V-101",
+        "order_date": "2026-09-14",
+        "lines": [
+          {
+            "line_no": 1,
+            "description": "Hex bolts M10, box of 100",
+            "quantity": "30",
+            "unit_price": "18.40"
+          }
+        ]
+      },
+      {
+        "po_number": "PO-1002",
+        "vendor_id": "V-102",
+        "order_date": "2026-09-18",
+        "lines": [
+          {
+            "line_no": 1,
+            "description": "Desk organizer",
+            "quantity": "25",
+            "unit_price": "14.95"
+          }
+        ]
+      },
+      {
+        "po_number": "PO-1003",
+        "vendor_id": "V-103",
+        "order_date": "2026-09-22",
+        "lines": [
+          {
+            "line_no": 1,
+            "description": "Wire nuts, bag of 500",
+            "quantity": "12",
+            "unit_price": "21.70"
+          }
+        ]
+      },
+      {
+        "po_number": "PO-3201",
+        "vendor_id": "V-102",
+        "order_date": "2026-11-02",
+        "lines": [
+          {
+            "line_no": 1,
+            "description": "Binder clips, box",
+            "quantity": "100",
+            "unit_price": "2.40"
+          }
+        ]
+      }
+    ],
+    "goods_receipts": [
+      {
+        "receipt_id": "GR-1001",
+        "po_number": "PO-1001",
+        "received_date": "2026-09-28",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "30"
+          }
+        ]
+      },
+      {
+        "receipt_id": "GR-1002",
+        "po_number": "PO-1002",
+        "received_date": "2026-10-01",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "25"
+          }
+        ]
+      },
+      {
+        "receipt_id": "GR-1003",
+        "po_number": "PO-1003",
+        "received_date": "2026-10-03",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "12"
+          }
+        ]
+      },
+      {
+        "receipt_id": "GR-3201",
+        "po_number": "PO-3201",
+        "received_date": "2026-11-06",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "98"
+          }
+        ]
+      }
+    ],
+    "paid_invoices": [
+      {
+        "vendor_id": "V-101",
+        "invoice_number": "IL-0391",
+        "invoice_date": "2026-10-02",
+        "total": "552.00",
+        "po_number": "PO-1001",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "30"
+          }
+        ]
+      },
+      {
+        "vendor_id": "V-102",
+        "invoice_number": "TW-5104",
+        "invoice_date": "2026-10-06",
+        "total": "396.18",
+        "po_number": "PO-1002",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "25"
+          }
+        ]
+      },
+      {
+        "vendor_id": "V-103",
+        "invoice_number": "LES-22870",
+        "invoice_date": "2026-10-08",
+        "total": "281.88",
+        "po_number": "PO-1003",
+        "lines": [
+          {
+            "po_line_no": 1,
+            "quantity": "12"
+          }
+        ]
+      },
+      {
+        "vendor_id": "V-105",
+        "invoice_number": "BFS-2026-10",
+        "invoice_date": "2026-10-31",
+        "total": "1850.00",
+        "po_number": null,
+        "lines": []
+      }
+    ]
+  },
+  "invoice": {
+    "vendor_name": "Tidewater Office Supplies LLC",
+    "vendor_tax_id": "52-1184420",
+    "invoice_number": "TW-5602",
+    "invoice_date": "2026-11-10",
+    "po_number": "PO-3201",
+    "currency": "USD",
+    "lines": [
+      {
+        "description": "Binder clips, box",
+        "quantity": "100",
+        "unit_price": "2.40",
+        "line_total": "240.00"
+      }
+    ],
+    "subtotal": "240.00",
+    "tax": "0.00",
+    "total": "240.00",
+    "bank_account": "US-0300-9912-0417"
+  },
+  "expected": {
+    "outcome": "FLAGGED",
+    "reasons": [
+      "QTY_EXCEEDS_RECEIVED"
+    ]
+  }
+}

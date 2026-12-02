@@ -99,3 +99,28 @@ def test_hello_can_print_emoji_to_a_windows_pipe():
 
     assert done.returncode == 0, done.stderr
     assert "\U0001f600".encode() in done.stdout
+
+
+def test_scenarios_lists_all_32_with_their_expected_outcome():
+    result = runner.invoke(app, ["scenarios"])
+
+    assert result.exit_code == 0
+    rows = [line for line in result.stdout.splitlines() if line[:1].isalpha()]
+    assert len(rows) == 32 + 1  # 32 scenarios plus the header row
+    assert any(r.startswith("clean-01") and "APPROVED" in r for r in rows)
+    assert any(r.startswith("qty-01") and "QTY_EXCEEDS_RECEIVED" in r for r in rows)
+
+
+def test_scenarios_can_show_only_held_out_cases():
+    result = runner.invoke(app, ["scenarios", "--split", "test"])
+
+    rows = [line for line in result.stdout.splitlines() if line[:1].isalpha()]
+    assert len(rows) == 11 + 1
+    assert all(" test " in r for r in rows[1:])
+
+
+def test_scenarios_rejects_a_misspelled_split():
+    result = runner.invoke(app, ["scenarios", "--split", "tset"])
+
+    assert result.exit_code != 0
+    assert "tset" in result.output

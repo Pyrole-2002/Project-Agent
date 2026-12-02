@@ -33,3 +33,6 @@ Thumbs.db
 
 # --- Claude Code local settings (machine-specific) ---
 .claude/settings.local.json
+
+# --- Generated invoice PDFs (rebuild with: uv run python scripts/generate_invoices.py) ---
+data/invoices/

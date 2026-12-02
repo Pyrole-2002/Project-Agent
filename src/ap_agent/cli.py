@@ -1,10 +1,20 @@
 """The `ap` command-line app. Run `uv run ap --help` to see the commands."""
 
 import sys
+from enum import StrEnum
+from typing import Annotated
 
 import typer
 
 from ap_agent.llm import LLMError, get_llm
+from ap_agent.scenarios import load_scenarios
+
+
+class Split(StrEnum):
+    ALL = "all"
+    DEV = "dev"
+    TEST = "test"
+
 
 app = typer.Typer(no_args_is_help=True, help="AP Invoice Agent.")
 
@@ -25,7 +35,9 @@ def use_utf8_output() -> None:
 
 @app.command()
 def hello(
-    prompt: str = typer.Option("Say hello in one short sentence.", help="What to ask the model."),
+    prompt: Annotated[str, typer.Option(help="What to ask the model.")] = (
+        "Say hello in one short sentence."
+    ),
 ) -> None:
     """Send one message to the configured model and print its reply. A setup check."""
     try:
@@ -41,3 +53,16 @@ def hello(
         f"latency={resp.latency_ms:.0f}ms"
     )
     typer.secho(stats, dim=True)
+
+
+@app.command()
+def scenarios(
+    split: Annotated[Split, typer.Option(help="Which scenarios to show.")] = Split.ALL,
+) -> None:
+    """List the test scenarios and the outcome a correct system should reach for each."""
+    rows = [s for s in load_scenarios() if split in (Split.ALL, s.split)]
+    typer.echo(f"{'ID':<19} {'SPLIT':<5} {'EXPECTED':<13} REASONS")
+    for s in rows:
+        reasons = ", ".join(s.expected.reasons) or "-"
+        typer.echo(f"{s.id:<19} {s.split:<5} {s.expected.outcome:<13} {reasons}")
+    typer.secho(f"\n{len(rows)} scenarios. Details: data/scenarios/<ID>.json", dim=True)
